@@ -1,6 +1,8 @@
 """Split HVBD master PNGs into per-cell PNGs + metadata.jsonl.
 
-Uniform-grid splitter for the regular (rows × cols) HVBD masters.
+Splits along measured grid-line coordinates, not by dividing the image
+size: masters carry a title, a header row and margins, and their columns
+are not equally wide, so an even split cuts across cell borders.
 Irregular masters (L7 groups-of-3×3, L8 groups-of-5×5, HVBDT benchmark
 sheets) need per-master logic — TODO when those raw PNGs land.
 
@@ -28,24 +30,41 @@ ANCHOR_CORE_DOMAINS_BY_COL = [
 ]
 
 
-def split_uniform_grid(
+# Pixel coordinates of the drawn grid lines in HVBD_anchor_core_v1.png.
+# The title, the column-label row (y 39-67) and the bottom margin lie outside.
+ANCHOR_CORE_SIZE = (1254, 1254)
+ANCHOR_CORE_X_LINES = [8, 85, 165, 245, 324, 403, 482, 560, 638,
+                       716, 792, 867, 943, 1018, 1092, 1168, 1245]
+ANCHOR_CORE_Y_LINES = [67, 145, 223, 301, 379, 457, 535, 613,
+                       692, 770, 848, 927, 1005, 1084, 1163]
+# Pixels dropped on each side of a line; the line plus its white gutter and
+# anti-aliasing reaches at most 3-4 px from the coordinates above.
+LINE_INSET = 4
+
+
+def split_grid(
     src_path: Path, out_dir: Path,
-    rows: int, cols: int, level_id: str,
+    x_lines: list, y_lines: list, level_id: str,
     cell_id_prefix: str,
+    expected_size: tuple,
+    inset: int = LINE_INSET,
     domains_by_col: list | None = None,
 ) -> list:
-    """Split a uniform rows×cols grid into per-cell PNGs.
+    """Split a master into the cells between consecutive grid lines.
     Returns list of metadata records."""
-    out_dir.mkdir(parents=True, exist_ok=True)
+    rows, cols = len(y_lines) - 1, len(x_lines) - 1
     with Image.open(src_path) as im:
-        W, H = im.size
-        cell_w = W // cols
-        cell_h = H // rows
+        if im.size != tuple(expected_size):
+            raise ValueError(
+                f"{src_path.name} is {im.size}, but its grid lines were measured "
+                f"at {tuple(expected_size)}; re-measure them before splitting."
+            )
+        out_dir.mkdir(parents=True, exist_ok=True)
         records = []
         for r in range(rows):
             for c in range(cols):
-                x0, y0 = c * cell_w, r * cell_h
-                x1, y1 = x0 + cell_w, y0 + cell_h
+                x0, x1 = x_lines[c] + inset, x_lines[c + 1] - inset
+                y0, y1 = y_lines[r] + inset, y_lines[r + 1] - inset
                 cell = im.crop((x0, y0, x1, y1))
                 domain = (domains_by_col[c] if domains_by_col and c < len(domains_by_col)
                           else f"col{c}")
@@ -77,9 +96,10 @@ def main():
     # Anchor core: 14×16, columns are 16 visual domains.
     src = raw_dir / "HVBD_anchor_core_v1.png"
     if src.exists():
-        recs = split_uniform_grid(
+        recs = split_grid(
             src, cells_dir / "anchor_core_v1",
-            rows=14, cols=16, level_id="anchor_core",
+            x_lines=ANCHOR_CORE_X_LINES, y_lines=ANCHOR_CORE_Y_LINES,
+            expected_size=ANCHOR_CORE_SIZE, level_id="anchor_core",
             cell_id_prefix="HVBD_anchor_core_v1",
             domains_by_col=ANCHOR_CORE_DOMAINS_BY_COL,
         )
@@ -88,7 +108,8 @@ def main():
     else:
         print(f"[split] SKIP HVBD_anchor_core_v1.png (not present)")
 
-    # L1-L6 will be added in similar fashion when their raw PNGs land.
+    # L1-L6 will be added in similar fashion (with their own measured
+    # grid lines) when their raw PNGs land.
     # L7/L8/HVBDT-benchmark are non-uniform — handled by separate scripts.
 
     with metadata_path.open("w", encoding="utf-8") as f:
