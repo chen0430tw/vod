@@ -1,6 +1,6 @@
 # Stage 1 / Stage 2: what was wrong with the samples, and what fixed it
 
-**Date**: 2026-12-27
+**Date**: 2026-12-27, Stage 1 tuning added 2026-12-28
 **Scope**: `scripts/ablations/run_real_image_rgb64.py` (Stage 1, unconditional)
 and `run_real_image_rgb64_cond.py` (Stage 2, class-conditional), CIFAR-10
 upsampled to 64×64.
@@ -26,6 +26,10 @@ horses are recognisable; cats, dogs, birds and frogs are still blurry.
 
 Stage 2 was also trained for class guidance but never used it. It now samples
 with `--guidance-scale 3`. All of these are the defaults.
+
+Stage 1 was then [tuned](#stage-1-tuning): a larger noise shift, a wider model
+and a longer run lowered its Fréchet distance from 6.9 to 4.7. Stage 2 has not
+been retuned and still uses the earlier settings, including `--noise-shift 2`.
 
 ## The three problems
 
@@ -64,7 +68,8 @@ the per-image colour variation that survives sampling is:
 | Shifted cosine, shift 2 | 250 | 96% |
 
 `prototype/tests/test_noise_schedule.py` checks this property. The shift should
-grow with resolution; 2 matches 32 px images upsampled to 64 px.
+grow with resolution. 2 was chosen for 32 px images upsampled to 64 px; Stage 1
+now uses 4, which gave better samples in the tuning runs below.
 
 ## Results
 
@@ -89,6 +94,43 @@ Every run uses two-stage training, attention, 50,000 training images, about
 
 *Stage 2 without guidance, same row order. In the generated rows, columns 1–10
 are airplane, automobile, bird, cat, deer, dog, frog, horse, ship and truck.*
+
+### Stage 1 tuning
+
+Each run has 80,000 steps at batch size 32 (2.56 million images, 1.7 times the
+earlier run), learning-rate warmup, a cosine decay to 1% and random left-right
+flips. 100 sampling steps.
+
+| Noise shift | Peak learning rate | Hidden width | Fréchet distance | Per-image colour std | Pairwise difference |
+|---|---|---|---|---|---|
+| *2 (earlier run)* | *1e-4* | *128* | *6.9* | *0.101* | *0.082* |
+| 2 | 6e-4 | 128 | 8.3 | 0.094 | 0.080 |
+| 3 | 6e-4 | 128 | 5.7 | 0.110 | 0.090 |
+| 3, other seed | 6e-4 | 128 | 5.6 | 0.111 | 0.090 |
+| 4 | 6e-4 | 128 | 5.4 | 0.116 | 0.097 |
+| 3 | 5e-4 | 192 | 5.2 | 0.111 | 0.093 |
+| 3 | 2e-4 | 128 | 5.3 | 0.111 | 0.092 |
+| 4 | 2e-4 | 128 | 5.2 | 0.116 | 0.097 |
+| 3 | 2e-4 | 192 | 4.7 | 0.110 | 0.092 |
+| **4** | **2e-4** | **192** | **4.5** | **0.116** | **0.097** |
+| **Same, trained with the Stage 1 script** | | | **4.7** | **0.121** | **0.099** |
+| Real test images | | | 0.4 | 0.139 | 0.121 |
+
+The rows above the last two used a separate tuning loop. The Stage 1 script,
+with these settings as its defaults, reproduces the result.
+
+- **Noise shift** helped most: 8.3 to 5.7 from shift 2 to 3 at the same
+  learning rate.
+- **Learning rate.** In short runs (256,000 images) 6e-4 was best, but in full
+  runs 2e-4 was better. Short runs are a poor guide to this setting.
+- **Width 192** gives 21.2M parameters instead of 9.5M.
+- **Batch size.** For the same number of images, 64 and 128 learned less than 32.
+- **Little or no effect** in short runs: weight decay 1e-2, Adam beta2 0.99 and
+  a 1% instead of 10% final learning rate.
+
+![Stage 1 tuning](figures/stage1_tuning.png)
+
+*Rows 1–3: earlier run. Rows 4–7: tuned Stage 1 script. Last row: real images.*
 
 ### Class guidance (Stage 2, no retraining)
 
@@ -119,8 +161,10 @@ At 5, colours vary more than in real images and start to look oversaturated.
   trained for this comparison (90% test accuracy). They are not comparable with
   published Inception FID.
 - **Sample size.** 1,000 samples per model, compared with 1,000 held-out test
-  images. Each setting was trained once, so variation between training seeds is
-  unknown.
+  images. One setting was trained with two seeds and differed by 0.1 in Fréchet
+  distance; the others were trained once. Small differences are not reliable.
+  The settings were chosen on the same test images, so the best score is
+  slightly optimistic.
 - **PASS is a weak gate.** The scripts' five checks also passed for the grey
   linear-schedule runs above. Judge from the samples and the metrics above.
 - **Saved sample grids are contrast-stretched** per image by `save_grid`, which
@@ -128,27 +172,30 @@ At 5, colours vary more than in real images and start to look oversaturated.
   saved stretched, so their true colour variation is unknown.
 - **Copying.** For each stage, the ten samples closest to the training set were
   inspected; none was a copy.
-- **Evaluation script.** It was a one-off and is not in the repository.
+- **Evaluation script and tuning loop.** Both were one-offs and are not in the
+  repository.
 
 ## Reproducing
 
-Both stages together took about 40 minutes on one H100 and used 22 GB of GPU
-memory:
+On one H100, Stage 1 took 45 minutes and 15 GB of GPU memory:
 
 ```bash
-COMMON="--dataset cifar10 --image-size 64 --train-n 50000 --epochs 31 \
-  --minibatch-size 32 --hidden 128 --channels 8 --lr 1e-4 --n-samples 8 --amp \
+COMMON="--dataset cifar10 --image-size 64 --train-n 50000 --n-samples 8 --amp \
   --checkpoint-every 10"
 
-python scripts/ablations/run_real_image_rgb64.py $COMMON \
+python scripts/ablations/run_real_image_rgb64.py $COMMON --epochs 52 \
   --checkpoint-dir runs/stage1/ckpt --out runs/stage1/samples \
   --report-out runs/stage1/result.json --md-out runs/stage1/report.md
 
-python scripts/ablations/run_real_image_rgb64_cond.py $COMMON \
+python scripts/ablations/run_real_image_rgb64_cond.py $COMMON --epochs 31 \
+  --minibatch-size 32 --hidden 128 --channels 8 --lr 1e-4 \
   --checkpoint-dir runs/stage2/ckpt --out runs/stage2/samples \
   --report-out runs/stage2/result.json --md-out runs/stage2/report.md
 ```
 
-For the old behaviour, add `--ae-steps 0 --no-global-attention --noise-schedule
+For the Stage 1 run before tuning, use the Stage 2 options above plus
+`--noise-shift 2 --cosine-eta-floor 0.1 --warmup-steps 0 --no-hflip`.
+
+For the May behaviour, also add `--ae-steps 0 --no-global-attention --noise-schedule
 linear --sample-steps 50`, plus `--guidance-scale 1` for Stage 2. `--resume`
 refuses a checkpoint trained with a different noise schedule.

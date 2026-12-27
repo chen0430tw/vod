@@ -28,7 +28,7 @@ diffusion architecture: a single shared entropy field
 This contrasts with type C designs (Sora, LPM 1.0) that route each
 modality through independent encoders into a shared backbone.
 
-**Status: research prototype, about 8–9M parameters. Stage 1/2 samples were
+**Status: research prototype, about 9–21M parameters. Stage 1/2 samples were
 fixed in December 2026; object quality is still well below real images.**
 
 * **v16 Chladni 16×16 grayscale** — synthetic substrate baseline,
@@ -36,8 +36,9 @@ fixed in December 2026; object quality is still well below real images.**
   PASS 5/5 (paper §5).
 * **Stage 1 RGB 64×64** — real CIFAR-10 RGB with learned Conv2d
   projection head. Reconstruction is visually identical to the input.
-  Generated colour variation is 0.105, against 0.139 for real images
-  (0.025 before the noise-schedule fix).
+  Generated colour variation is 0.121, against 0.139 for real images
+  (0.025 before the noise-schedule fix). Cars, ships and animals are often
+  recognisable but still blurry.
 * **Stage 2 class conditioning** — additive class embedding on the
   time-emb path, sampled with classifier-free guidance. A CIFAR-10
   classifier recognises the requested class in 56% of samples (chance

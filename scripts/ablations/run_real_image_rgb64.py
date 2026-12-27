@@ -40,6 +40,7 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import math
 import os
 import sys
 import time
@@ -697,13 +698,15 @@ def train_model(args, device, batched_targets):
           f"steps_per_epoch={steps_per_epoch}  total_steps={total_steps}",
           flush=True)
 
-    # Fix F (re-tuned for v8): cosine over total_steps, not epochs.
-    # Fix L (v10): eta_min raised from lr*0.01 → lr * args.cosine_eta_floor
-    #   default 0.1 (so lr=1e-4 bottoms at 1e-5 not 1e-6, preventing the
-    #   "lock into narrow basin" failure mode seen in v9 5k.
-    lr_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        opt, T_max=total_steps, eta_min=args.lr * args.cosine_eta_floor,
-    ) if args.lr_schedule == "cosine" else None
+    # Cosine over total_steps (not epochs), ending at lr * --cosine-eta-floor.
+    # A linear warmup over the first --warmup-steps multiplies the schedule.
+    def lr_factor(step):
+        warm = min(1.0, (step + 1) / max(1, args.warmup_steps))
+        if args.lr_schedule != "cosine":
+            return warm
+        cos = 0.5 * (1 + math.cos(math.pi * min(1.0, step / total_steps)))
+        return warm * (args.cosine_eta_floor + (1 - args.cosine_eta_floor) * cos)
+    lr_scheduler = torch.optim.lr_scheduler.LambdaLR(opt, lr_factor)
     stats = LatentStats(ema_decay=0.99)  # kept for ckpt back-compat, not used
 
     # Fix P (v11): LDM-style fixed scaling factor (Rombach 2022 / SD 0.18215).
@@ -787,8 +790,6 @@ def train_model(args, device, batched_targets):
                 f"{k}={was.get(k)} (now {getattr(args, k)})" for k in changed))
         m.load_state_dict(ck["model"])
         opt.load_state_dict(ck["opt"])
-        if lr_scheduler is not None and ck.get("lr_scheduler") is not None:
-            lr_scheduler.load_state_dict(ck["lr_scheduler"])
         stats.mean = ck["stats_mean"]
         stats.std = ck["stats_std"]
         stats.initialized = ck.get("stats_initialized", True)
@@ -796,6 +797,11 @@ def train_model(args, device, batched_targets):
             saved = ck.get("ema") or dict(m.named_parameters())
             ema_shadow = {n: saved[n].detach().clone() for n in ema_shadow}
         start_ep = int(ck["ep"]) + 1
+        # Only the position and base rate: older checkpoints hold the state of
+        # another scheduler class, which LambdaLR cannot load.
+        lr_scheduler.last_epoch = start_ep * steps_per_epoch
+        if ck.get("lr_scheduler") is not None:
+            lr_scheduler.base_lrs = ck["lr_scheduler"]["base_lrs"]
         print(f"[train] resumed from {args.resume} at ep={start_ep}", flush=True)
 
     def save_ckpt(ep_now, tag="latest"):
@@ -806,7 +812,7 @@ def train_model(args, device, batched_targets):
             "ep": ep_now,
             "model": m.state_dict(),
             "opt": opt.state_dict(),
-            "lr_scheduler": lr_scheduler.state_dict() if lr_scheduler is not None else None,
+            "lr_scheduler": lr_scheduler.state_dict(),
             "stats_mean": stats.mean,
             "stats_std": stats.std,
             "stats_initialized": stats.initialized,
@@ -842,12 +848,21 @@ def train_model(args, device, batched_targets):
             else:
                 mb_targets = {k: v.index_select(0, idx) for k, v in batched_targets.items()}
 
+            if args.hflip:   # mirror half of the images; width is the axis before RGB
+                flip = torch.rand(idx.shape[0], generator=rng_torch).to(device) < 0.5
+                mb_targets = {k: torch.where(flip.view(-1, *[1] * (v.dim() - 1)), v.flip(-2), v)
+                              for k, v in mb_targets.items()}
+
             opt.zero_grad(set_to_none=True)
             with autocast_ctx:
                 if latents is None:
                     x_0_live = batched_encode(m, mb_targets)
                 # Fix P (v11): fixed scaling, NO EMA, NO mean shift.
-                if latents is not None:
+                if latents is not None and args.hflip:
+                    # The cached latents are of unflipped images.
+                    with torch.no_grad():
+                        x_0_for_diff = batched_encode(m, mb_targets).float() * scaling
+                elif latents is not None:
                     x_0_for_diff = latents.index_select(0, idx)
                 elif args.use_fixed_scaling:
                     x_0_for_diff = x_0_live.detach() * scaling
@@ -880,8 +895,7 @@ def train_model(args, device, batched_targets):
                 params_to_clip += list(weak_decoder.parameters())
             torch.nn.utils.clip_grad_norm_(params_to_clip, 1.0)
             opt.step()
-            if lr_scheduler is not None:
-                lr_scheduler.step()
+            lr_scheduler.step()
             ema_step()  # Fix N: EMA-of-weights update per optimizer step
             global_step += 1
 
@@ -1009,14 +1023,18 @@ def main():
     p.add_argument("--epochs", type=int, default=1500,
                    help="Fix O (v10): default lowered from 5000 → 1500. "
                         "v8/v9 5k showed stability degradation past plateau.")
-    p.add_argument("--lr", type=float, default=2e-3)
+    p.add_argument("--lr", type=float, default=2e-4,
+                   help="peak learning rate. 6e-4 learns faster in short runs but "
+                        "ends worse in long ones (docs/stage1_stage2_fixes.md).")
+    p.add_argument("--warmup-steps", type=int, default=500,
+                   help="linear learning-rate warmup, in optimizer steps.")
+    p.add_argument("--hflip", action=argparse.BooleanOptionalAction, default=True,
+                   help="mirror each training image left-right with probability 0.5.")
     p.add_argument("--weight-decay", type=float, default=1e-3,
                    help="Fix M (v10): default 10× v8/v9 (1e-4 → 1e-3) to "
                         "counter T=1 fold's 8× per-epoch param/data ratio.")
-    p.add_argument("--cosine-eta-floor", type=float, default=0.1,
-                   help="Fix L (v10): cosine eta_min = lr * floor. v8/v9 "
-                        "used 0.01 → 1e-6 trapped model in narrow basin. "
-                        "v10 default 0.1 → 1e-5 keeps optimizer mobile.")
+    p.add_argument("--cosine-eta-floor", type=float, default=0.01,
+                   help="the cosine schedule ends at lr * floor.")
     p.add_argument("--ema-decay", type=float, default=0.999,
                    help="Fix N (v10): EMA-of-weights decay. 0 disables. "
                         "Sampling uses EMA snapshot, not live params.")
@@ -1055,7 +1073,7 @@ def main():
     p.add_argument("--noise-schedule", choices=["shifted_cosine", "linear"],
                    default="shifted_cosine",
                    help="linear is the old schedule; it washes out image-wide colour.")
-    p.add_argument("--noise-shift", type=float, default=2.0,
+    p.add_argument("--noise-shift", type=float, default=4.0,
                    help="sigma/alpha multiplier of shifted_cosine; larger = more "
                         "steps at high noise.")
     p.add_argument("--diffusion-steps", type=int, default=None,
@@ -1063,8 +1081,8 @@ def main():
     p.add_argument("--sample-steps", type=int, default=100,
                    help="DDIM steps used for the generated samples.")
     p.add_argument("--time-dim", type=int, default=64)
-    p.add_argument("--hidden", type=int, default=32)
-    p.add_argument("--channels", type=int, default=4)
+    p.add_argument("--hidden", type=int, default=192)
+    p.add_argument("--channels", type=int, default=8)
     p.add_argument("--n-samples", type=int, default=8)
     p.add_argument("--w-recon", type=float, default=1.0)
     p.add_argument("--cpu", action="store_true")
@@ -1077,10 +1095,10 @@ def main():
                    help="constant lr or cosine decay to --cosine-eta-floor times the base lr")
     p.add_argument("--amp", action="store_true",
                    help="enable bf16 autocast + cudnn.benchmark on CUDA (Fix G)")
-    p.add_argument("--minibatch-size", type=int, default=256,
+    p.add_argument("--minibatch-size", type=int, default=32,
                    help="minibatch size for SGD (Fix H). Activation peak "
-                        "scales with this, not train_n. Default 256 fits "
-                        "hidden=128 ch=8 in <8GB on H100.")
+                        "scales with this, not train_n. Larger batches learned "
+                        "less per image in Stage 1 tuning.")
     p.add_argument("--checkpoint-dir", type=str, default=None,
                    help="if set, save model+opt+sched+stats every "
                         "--checkpoint-every epochs (Fix I). Required to "
