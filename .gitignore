@@ -45,6 +45,7 @@ checkpoints/
 generated/
 **/generated/
 *.png
+!docs/figures/*.png
 *.jpg
 *.jpeg
 *.gif

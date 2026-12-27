@@ -148,7 +148,7 @@ Decisive metrics:
 |---|---|---|---|
 | total wall-clock | T_vod | T_ldm | T_ldm/T_vod (target ~16×) |
 | anchor PNGs needed | 1 | 16 | 16× saved |
-| VAEs trained | 0 | 16 | type-B advantage |
+| VAEs trained | 0 (small frozen heads: about 7K parameters for images) | 16 | type-B advantage |
 | domain routing required | no | yes | type-B advantage |
 
 ---
@@ -208,3 +208,10 @@ the full Stage 3 plan.
    0.5` triggers mandatory diagnosis: reduce anchor_prob, add random
    rotation/scale, or use multi-anchor rotation.
 5. **No 17B at first round** — guide §0.2.
+6. **Carry over the Stage 1/2 fixes** — any new trainer must freeze the
+   encoder/decoder before measuring the latent scaling, let the denoiser see
+   the whole image, and use the shifted cosine schedule. Raise the shift with
+   resolution. See [`stage1_stage2_fixes.md`](stage1_stage2_fixes.md).
+7. **Do not trust PASS alone** — it also passed for grey samples. Compare
+   per-image colour variation with real images, and look at samples that are
+   not contrast-stretched.

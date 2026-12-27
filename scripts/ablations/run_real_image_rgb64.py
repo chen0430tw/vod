@@ -3,32 +3,30 @@
 Goal: confirm v16 substrate handles RGB 64×64 without external VAE/CLIP.
 
 Design (preserves type-B):
-  enc_image:  (H, W, 3) RGB → DCT lift per RGB channel → (H, W, 24) →
-              Linear(24, C=8) → 8-channel substrate
-  dec_image:  (H, W, 8) substrate → Linear(8, 3) → (H, W, 3) RGB
+  enc_image:  (H, W, 3) RGB → Conv2d 3×3 → SiLU → Conv2d 1×1 →
+              8-channel substrate
+  dec_image:  (H, W, 8) substrate → Conv2d 3×3 → SiLU → Conv2d 1×1 → RGB
   enc_video:  same as enc_image (T=1 fold)
   dec_video:  same as dec_image (T=1 fold)
 
-Single shared field U(t,y,x,c) c=8. RGB enters/exits through 1×1 projection
-heads only. NO external pretrained encoder, NO SD/VAE/CLIP. Type-B intact.
+Single shared field U(t,y,x,c) c=8. RGB enters/exits through small
+convolutional heads only. NO external pretrained encoder, NO SD/VAE/CLIP. Type-B intact.
 
-Inherits v16 fix bundle: A-O + P (LDM scaling) + Q (v-pred + zsnr) +
-R (weak decoder) + S' (DCT lift, RGB-aware here).
+Training is two-stage: the heads are trained and frozen first, then the
+latent scaling is measured and only the denoiser is trained. The denoiser
+has bottleneck self-attention and a shifted cosine noise schedule. Reasons
+and results: docs/stage1_stage2_fixes.md.
 
-This is a **smoke test**, not a research conclusion. Goal: confirm
-that the v16 fix bundle (P+Q+R+S' on top of A-O) trained on Chladni
-toy data also trains/reconstructs/samples something image-like when
-the data distribution is replaced with real natural images.
+The PASS verdict is a weak smoke check, not a measure of sample quality.
 
 Inherits from `run_unconditional_fidelity_v16.py`:
   Fix A-O (substrate plumbing, mb SGD, ckpt, pinned dataset, ...)
   Fix P  (LDM-style fixed scaling factor)
   Fix Q  (zero-terminal-SNR + v-prediction)
-  Fix R  (auxiliary weak decoder)
-  Fix S' (DCT-II 2D orthogonal field lift)
+  Fix R  (auxiliary weak decoder; off by default, joint training only)
 
 Key changes:
-  • Dataset: CIFAR-10 (uoft-cs/cifar10, HF parquet) → grayscale 32×32
+  • Dataset: CIFAR-10 (uoft-cs/cifar10, HF parquet) → RGB, resized to --image-size
   • LATENT_HW monkeypatched to args.image_size (default 32)
   • Image pixel range normalized to [-1, 1]
   • Per-task verdict: visual + descriptor + Codex-style 5 criteria
@@ -1076,7 +1074,7 @@ def main():
     p.add_argument("--prediction", choices=["x_0", "epsilon", "v"], default="v",
                    help="diffusion target — must be consistent across train+sample")
     p.add_argument("--lr-schedule", choices=["constant", "cosine"], default="cosine",
-                   help="constant lr or cosine decay to 1% of base over full run")
+                   help="constant lr or cosine decay to --cosine-eta-floor times the base lr")
     p.add_argument("--amp", action="store_true",
                    help="enable bf16 autocast + cudnn.benchmark on CUDA (Fix G)")
     p.add_argument("--minibatch-size", type=int, default=256,

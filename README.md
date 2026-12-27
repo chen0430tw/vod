@@ -28,17 +28,28 @@ diffusion architecture: a single shared entropy field
 This contrasts with type C designs (Sora, LPM 1.0) that route each
 modality through independent encoders into a shared backbone.
 
-**Status: three baselines PASS, paper-grade scale (8.4M parameters).**
+**Status: research prototype, about 8–9M parameters. Stage 1/2 samples were
+fixed in December 2026; object quality is still well below real images.**
 
 * **v16 Chladni 16×16 grayscale** — synthetic substrate baseline,
   `descriptor_distance(trained, ref)=0.43` vs untrained 6.93,
   PASS 5/5 (paper §5).
 * **Stage 1 RGB 64×64** — real CIFAR-10 RGB with learned Conv2d
-  projection head, Gate-0 reconstruction pixel-level visually
-  identical to reference, trained-vs-untrained gap 6.0 (paper §6).
+  projection head. Reconstruction is visually identical to the input.
+  Generated colour variation is 0.105, against 0.139 for real images
+  (0.025 before the noise-schedule fix).
 * **Stage 2 class conditioning** — additive class embedding on the
-  time-emb path, same-noise ablation MSE 0.055 confirms cond is
-  honored, Gate-0 better than Stage 1 unconditional (paper §7).
+  time-emb path, sampled with classifier-free guidance. A CIFAR-10
+  classifier recognises the requested class in 56% of samples (chance
+  10%, real images 90%). Trucks, ships and horses are recognisable;
+  cats, dogs, birds and frogs are still blurry.
+
+![Stage 2 samples at guidance 1, 3 and 5](docs/figures/stage2_guidance.png)
+
+*Stage 2 samples, one class per column: airplane, automobile, bird, cat,
+deer, dog, frog, horse, ship, truck. Three rows each at guidance 1 (off),
+3 (default) and 5. Details:
+[`docs/stage1_stage2_fixes.md`](docs/stage1_stage2_fixes.md).*
 
 The substrate `U(t,y,x,c)` is unchanged across all three settings —
 only the modality projection heads differ. Stage 3 (object-level
@@ -49,6 +60,13 @@ is the next milestone (see Roadmap).
 
 ## News
 
+- **2026-12-27** — Stage 1 and Stage 2 fixed. The May runs passed their
+  checks but produced blurry colour regions, because of latent scaling
+  drift, a limited receptive field and a noise schedule that skipped the
+  levels where colour is decided. Causes, results and limits:
+  [`docs/stage1_stage2_fixes.md`](docs/stage1_stage2_fixes.md). The
+  `grid_artifact_score` metric and the HVBD cell splitter were also
+  corrected; rerun `scripts/split_hvbd_subanchors.py` if you have old cells.
 - **2026-05-07** — Stage 1 (RGB 64×64) and Stage 2 (CIFAR-10 class
   conditioning) both PASS. Paper draft updated to 9 sections covering
   v16 / Stage 1 / Stage 2. Stage 3 redefined per
@@ -112,8 +130,8 @@ serialization (`save_pretrained`, `from_pretrained`, `config.json`,
 migration plan.
 
 > **Status reminder.** VOD is currently a research prototype.
-> Gate 0 visible output is passed. **Unconditional sample fidelity is
-> still the active quality target** — `scripts/sample.py` defaults to
+> Gate 0 visible output is passed. **Object-level sample quality is
+> still the active target** — `scripts/sample.py` defaults to
 > a Gate 0 / Chladni round-trip demo, not text-to-image.
 
 ---
@@ -121,7 +139,7 @@ migration plan.
 ## Quickstart
 
 ```bash
-# 1. Run the test suite (235 tests, ~25s on CPU)
+# 1. Run the test suite (289 tests, about 2 minutes on CPU)
 py -3.13 -m pytest prototype/tests -q
 
 # 2. Round-trip sampling demo (3 PNGs per sample: orig / recon / pipeline)
@@ -167,30 +185,10 @@ once `pip install -e .` has been done:
 py -3.13 scripts/ablations/run_diffusion_train.py --help
 py -3.13 scripts/ablations/run_gate0_verify.py --help
 py -3.13 scripts/ablations/run_msn_diagnostic.py --help
-# ...19 entry points total
 ```
 
-### Save / load (HF-compatible layout)
-
-```python
-from vod_minimal.native import NativeVOD, NativeVODConfig
-
-model = NativeVOD(NativeVODConfig(channels=4, hidden=32))
-model.save_pretrained("./my_vod")
-# writes ./my_vod/config.json + ./my_vod/model.safetensors
-
-reloaded = NativeVOD.from_pretrained("./my_vod")
-```
-
-### Selective decoding
-
-```python
-out = model(noisy_views)           # NativeVODOutput(sample=dict, latent=Tensor)
-predicted, u_pred = out            # tuple unpacking still works (legacy)
-
-# Decode only what you need:
-image_only = model.decode(out.latent, requested=("image",))
-```
+Stage 1 and Stage 2 training commands are in
+[`docs/stage1_stage2_fixes.md`](docs/stage1_stage2_fixes.md#reproducing).
 
 ---
 
@@ -204,19 +202,20 @@ vod/
 │   ├── vod_minimal/              # Core package (current import name; renamed in Phase 2)
 │   │   ├── native.py             # NativeVOD substrate (encode/decode/denoise)
 │   │   ├── denoisers.py          # UNet (default) + pointwise MLP (legacy)
-│   │   ├── diffusion.py          # DDPM schedule + DDIM sampler
+│   │   ├── diffusion.py          # Noise schedules (linear, shifted cosine) + DDIM sampler
 │   │   ├── chladni.py            # Chladni mode basis
 │   │   ├── binary_twin.py        # Binary-Twin symbol coupling loss
 │   │   ├── aimp.py               # TPSR / AIMP physical consistency
 │   │   └── ...
-│   ├── tests/                    # pytest suite (235 tests)
+│   ├── tests/                    # pytest suite (289 tests)
 │   ├── STATE_DICT_KEYS.md        # Frozen parameter naming contract
 │   ├── model_index.json          # HF Diffusers manifest draft
 │   └── modular_model_index.json  # Modular Diffusers manifest draft
 ├── scripts/
 │   ├── sample.py                 # Phase 1: minimal round-trip CLI
-│   └── ablations/                # 19 training / ablation / diagnostic scripts
+│   └── ablations/                # Training / ablation / diagnostic scripts, incl. Stage 1/2
 ├── docs/
+│   ├── stage1_stage2_fixes.md         # Current Stage 1/2 results
 │   ├── vod_full_mathematical_formulation.md
 │   ├── vod_hf_compatibility_plan.md   # Phase 1/2/3 plan
 │   ├── hf_modular_mapping.md
@@ -246,9 +245,9 @@ Research milestones (quality gates, not engineering Phases):
 | Gate 0 — encode/decode identity + denoiser no-op | **done** |
 | DDPM/DDIM — unconditional generation pipeline | **done** |
 | Unconditional sample fidelity — crisp Chladni samples (v16) | **done** (PASS 5/5) |
-| Scaling — hidden ≥ 128, 1024+ train, 32-64 spatial | **done** (Stage 1) |
-| Real-image transfer — RGB 64×64 unconditional (Stage 1) | **done** (PASS 5/5) |
-| Conditional generation — class label additive embedding (Stage 2) | **done** (PASS, cond_effect MSE 0.055) |
+| Scaling — hidden ≥ 128, 32-64 spatial, 50,000 training images | **done** (Stage 1) |
+| Real-image transfer — RGB 64×64 unconditional (Stage 1) | **done** for colour and layout; objects still blurry |
+| Conditional generation — class label additive embedding (Stage 2) | **done** (56% class accuracy at guidance 3) |
 | **Stage 3 — ImageNet-100 + controlled field generation** | **active focus** |
 
 **Stage 3 sub-milestones** (per [`docs/omni_diffusion_lessons_for_vod.md`](docs/omni_diffusion_lessons_for_vod.md)):
@@ -256,7 +255,7 @@ Research milestones (quality gates, not engineering Phases):
 | sub-step | scope | budget (RunPod B200×8) |
 |----------|-------|------------------------|
 | **3A** | ImageNet-100 object-level RGB unconditional | ~3h |
-| **3B** | CFG sweep `s ∈ {0, 1, 2, 4, 7.5}` on Stage-2 conditioner | ~1h |
+| **3B** | CFG sweep `s ∈ {0, 1, 2, 4, 7.5}` on Stage-2 conditioner (CIFAR-10 done for 1, 2, 3, 5) | ~1h |
 | **3C** | Partial field masking smoke (RePaint-style image inpainting) | ~30 min |
 | **3D** | Requested-extent API (`T=1` image, `T=8` short video, selective decoder dispatch) | ~30 min |
 
@@ -302,6 +301,7 @@ this repo is the minimal apparatus to study it.
 
 ## Documentation
 
+- [`docs/stage1_stage2_fixes.md`](docs/stage1_stage2_fixes.md) — current Stage 1/2 results, causes of the earlier grey samples, training commands
 - [`docs/vod_full_mathematical_formulation.md`](docs/vod_full_mathematical_formulation.md) — substrate equations, loss components, ablation results
 - [`docs/vod_hf_compatibility_plan.md`](docs/vod_hf_compatibility_plan.md) — Phase A/B/C roadmap, design decisions
 - [`docs/hf_modular_mapping.md`](docs/hf_modular_mapping.md) — future Modular Diffusers wrapper contract

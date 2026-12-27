@@ -2,6 +2,15 @@
 
 **Status**: v16 baseline + Stage 1 (RGB64) + Stage 2 (class cond), 2026-05-07
 
+> **Correction, 2026-12-27.** The Stage 1/2 numbers in this draft come from
+> the May runs, which had three defects: latent scaling drift, a limited
+> receptive field and an unsuitable noise schedule. The sample figures are also
+> contrast-stretched per image. Corrected results are in
+> [`stage1_stage2_fixes.md`](stage1_stage2_fixes.md). The abstract, §6–§9 and
+> the Stage 1/2 figures must be rewritten from them before submission, except
+> for §8.5 items 1–2 and the end of §9, which were revised on the same date.
+> The v16 Chladni results (§5) were not re-examined.
+
 ---
 
 ## Abstract
@@ -152,7 +161,9 @@ match the schedule's assumed `N(0, I)` prior, the latent is divided by a
 fixed empirical standard deviation — `0.18215` in the public Stable
 Diffusion checkpoint. The scaling factor is computed once on a held-out
 set and **frozen** for the entire diffusion training. Our **Fix P**
-adopts this recipe directly.
+adopts the fixed factor, but v16 and the May Stage 1/2 runs kept training the
+encoder after measuring it. Stage 1/2 now follow the full recipe: the encoder
+and decoder are trained and frozen before the factor is measured.
 
 ### 2.2 Karras EDM and the noise-schedule axis
 
@@ -455,6 +466,11 @@ mode space rather than collapsing onto a single mode.
 
 ## 6. Stage 1: real-image RGB 64×64 substrate
 
+> **Superseded for sample quality** (2026-12-27), see
+> [`stage1_stage2_fixes.md`](stage1_stage2_fixes.md). The reconstruction and
+> projection-head findings (§6.1–§6.2) are unaffected. The samples in §6.4
+> are shown contrast-stretched, so they look more colourful than they are.
+
 To test whether the v16 fix bundle is Chladni-specific or transfers to a
 real-image distribution, we run a smoke test on **CIFAR-10 RGB upsampled
 to 64×64**. The substrate `U(t,y,x,c)` is preserved; only the
@@ -548,6 +564,11 @@ external VAE/CLIP, with a ~17-minute single-GPU training budget.
 
 ## 7. Stage 2: class conditioning via additive embedding
 
+> **Superseded for sample quality** (2026-12-27), see
+> [`stage1_stage2_fixes.md`](stage1_stage2_fixes.md). With the three fixes and
+> guidance 3, the requested class is recognised in 56% of samples, so
+> conditioning now goes beyond the colour tone described in §7.4.
+
 Stage 2 tests whether the conditioning interface is intact: can a class
 label, injected through the standard timestep-embedding additive path,
 shift the generated distribution in a measurable way?
@@ -624,7 +645,7 @@ granularity, not object-semantic. At 8.4M parameters, 64×64 RGB, and
 that DDIM converges to, not the object identity. Object-level
 conditioning would require either (a) a substantially larger substrate
 (~100M params), (b) a real-scale dataset (ImageNet-1K curated subset,
-per the substrate-self-stratified anchor proposal in §9), or both.
+e.g. selected as discussed in §8.5), or both.
 
 ### 7.5 Stage 2 contributions to the type-B argument
 
@@ -681,6 +702,12 @@ single H100 produces image-like color blobs but not object-level
 generation. Object-level generation likely requires either ~100M
 params or ImageNet-scale curated data (proposed in §8.5).
 
+*Correction, 2026-12-27:* this estimate was too pessimistic. With the fixes in
+[`stage1_stage2_fixes.md`](stage1_stage2_fixes.md), a 9.5M-parameter model
+trained on 50,000 CIFAR-10 images produces recognisable trucks, ships and
+horses. Other classes are still blurry, so the effect of model size and data
+remains to be measured.
+
 ### 8.2 The Linear(1, C) encoder lesson
 
 An encoder that takes a scalar input (single-channel image, raw audio
@@ -722,23 +749,47 @@ We recommend this protocol for any new latent-diffusion architecture.
 
 ### 8.5 Future work
 
-1. **Substrate-self-stratified ImageNet anchor**. To scale beyond toy
-   data without dumping the full ImageNet-1.28M, we propose a
-   *quickcook*-style data-curation strategy (analogous to the
-   anchor + dilution mix used in our companion APT-Transformer LLM
-   pretraining): use the v16-trained substrate's own 8-channel latent
-   as a feature extractor, K-means cluster ImageNet candidates, and
-   take 100K–300K stratified samples covering the substrate-projected
-   distribution. This is a paper-worthy claim in itself: *the type-B
-   substrate is its own dataset curator* — a property type-A LDM
-   architectures cannot easily replicate because their VAE latent is
-   not jointly trained with the diffusion. RunPod B200×8 estimated
-   2–3 hours from CIFAR-PASS to ImageNet-100-curated PASS.
-2. **Object-level conditioning**. The 0.055 cond-effect MSE is
-   color-tone-prior shift, not semantic. Object-level conditioning at
-   the same scale either requires ~100M parameters or richer
-   (caption-aligned) supervision. The CFG infrastructure (null token
-   + p=0.1 dropout) is in place.
+1. **Self-stratified data selection (untested hypothesis)**. To scale beyond
+   toy data without using all 1.28M ImageNet images, one option is to cluster
+   the candidates with the model's own features and sample evenly across
+   clusters, in the spirit of the anchor + dilution mix used in our companion
+   APT-Transformer pretraining.
+
+   An earlier draft presented this as a property specific to type B, because
+   the encoder was said to be trained jointly with the diffusion model. We
+   withdraw that claim. The encoder never received a diffusion gradient: Fix D
+   detaches the latent, in v16 as well as in Stage 1/2, and Stage 1/2 now
+   freeze the encoder first.
+
+   A check on CIFAR-10 with the unconditional Stage 1 model shows which
+   features could carry such a signal (10,000 training and 2,000 test images):
+
+   | Features | kNN class accuracy | Cluster–class NMI | Rare-class share |
+   |---|---|---|---|
+   | Pixels, 4×4 average | 37% | 0.11 | 22% |
+   | Encoder latent, 4×4 average | 39% | 0.12 | 22% |
+   | Denoiser bottleneck, untrained | 30% | 0.11 | 22% |
+   | Denoiser bottleneck, trained | **48%** | **0.17** | 23% |
+   | Random selection | – | – | 22% |
+
+   *kNN uses 20 neighbours (chance 10%); clustering is k-means with 100
+   clusters. Rare-class share: the five rarest classes' share of 1,000 images
+   picked evenly across clusters from a 10:1 long-tailed pool, mean of 10
+   draws (standard deviation about 1–2 points; 50% would be balanced).
+   Denoiser features use noise level t = 200 of 1000.*
+
+   The encoder adds almost nothing over raw pixels. The denoiser does learn
+   class information without labels, but selecting data with it was no better
+   than random selection here. Learned denoiser features are also known from
+   other diffusion models (Baranchuk et al. 2022; Xiang et al. 2023), so they
+   are not an advantage of type B. Before relying on self-selection, compare
+   models trained on equal-sized subsets chosen at random, by class balance,
+   by an external encoder such as DINO, and by VOD's denoiser features. If
+   random selection does as well, use random selection.
+2. **Object-level conditioning**. With the December fixes and guidance 3, a
+   classifier recognises the requested class in 56% of Stage 2 samples, but
+   cats, dogs, birds and frogs are still blurry. How much more data, longer
+   training or a larger model would each help has not been measured.
 3. **Text conditioning** via the existing `enc_text` projection head.
    The same additive-time-embedding path used for class id should
    accept a learned text-token aggregation; cross-attention is not
@@ -778,10 +829,17 @@ Sora-style (type C, modality-private encoder + shared backbone). The
 fix bundle, preflight protocol, and three baselines (v16 / RGB64 /
 RGB64-cond) are released as a single open repository.
 
-Future work pushes the same substrate toward ImageNet-scale data via
-a substrate-self-stratified anchor (§8.5), where we expect the
-substrate's joint encoder–diffuser training to provide a curation
-signal that LDM-style architectures cannot easily reproduce.
+The distinction from LDM is architectural, not a matter of training. Like
+LDM, Stage 1/2 train and freeze an encoder and decoder before the diffusion
+model. What differs is their role: each image head is two convolutions (7,179
+parameters for encoder and decoder together, 0.08% of the model), the field
+keeps the full pixel resolution, and it is designed to be shared by all
+modalities. Only images have been tested on real data, so whether sharing one
+field helps across modalities is still open.
+
+Future work moves the same substrate toward ImageNet-scale data. How to choose
+that data is a separate, open question (§8.5): in a first check, selection by
+the model's own features did no better than random selection.
 
 ---
 
@@ -859,6 +917,12 @@ converged without that external sanity check.
    **[Stage 1 first-stage 3×3 conv pattern reference]**
 8. Lindeberg T. (1994). *Scale-Space Theory in Computer Vision.*
    Kluwer / Springer. **[Fix S' DCT-II lift basis classical context]**
-9. Goyal P., Caron M. *et al.* (2024). *Joint Example Selection (JEST):
-   Multimodal Curated Subsets Outperform Random Sampling.*
-   **[§8.5 substrate-self-stratified anchor data-curation analogue]**
+9. Evans T., Parthasarathy N., Merzic H., Hénaff O. J. (2024). *Data curation via
+   joint example selection further accelerates multimodal learning.*
+   arXiv:2406.17711. **[§8.5 data selection background]**
+10. Baranchuk D., Rubachev I., Voynov A., Khrulkov V., Babenko A. (2022).
+   *Label-Efficient Semantic Segmentation with Diffusion Models.*
+   ICLR 2022. arXiv:2112.03126. **[§8.5 denoiser features]**
+11. Xiang W., Yang H., Huang D., Wang Y. (2023). *Denoising Diffusion
+   Autoencoders are Unified Self-supervised Learners.* ICCV 2023.
+   arXiv:2303.09769. **[§8.5 denoiser features]**
