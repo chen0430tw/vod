@@ -5,6 +5,14 @@
 **Status**: Stage 1 + Stage 2 both PASS — type-B substrate engineering milestone reached
 **Purpose**: deliver results per your Stage protocol; ask one next-step direction
 
+> **Superseded, 2026-12-27.** Kept as a record of the May runs. PASS was a weak
+> gate: the samples were poor for three reasons that are now fixed.
+> "Needs ~100M params" and "the model covers different color modes" below did
+> not hold up, and guided sampling is now in use. The self-stratified data
+> selection proposed in §5–§6 did no better than random selection in a first
+> check ([paper draft](paper_v16_baseline.md) §8.5). Current results:
+> [`stage1_stage2_fixes.md`](stage1_stage2_fixes.md).
+
 ---
 
 ## 0. TL;DR

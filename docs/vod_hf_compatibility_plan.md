@@ -299,8 +299,9 @@ Phase 1 / 1A 优先级排序就是按这两条致命点设计的。其他项（s
         ▼
 [研究里程碑: unconditional sample fidelity] ── ✅ DONE
   ├─ v16 Chladni 16×16 grayscale (PASS 5/5)               ✅
-  ├─ Stage 1 RGB 64×64 unconditional (PASS 5/5)            ✅
-  └─ Stage 2 class conditioning (PASS, cond_effect 0.055)  ✅
+  ├─ Stage 1 RGB 64×64 unconditional (颜色与布局达标)       ✅
+  └─ Stage 2 class conditioning (引导 3，类别准确率 56%)    ✅
+     2026-12-27 修复后重训；部分类别的物体仍模糊，见 stage1_stage2_fixes.md
         │
         ▼
 [研究里程碑: Stage 3 ImageNet-100 + controlled field generation] ── 当前焦点

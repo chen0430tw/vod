@@ -79,6 +79,8 @@ Each stage is independently validated before the next is started.
    §5 of paper).
 2. ✅ **Real RGB 64×64 unconditional** — Stage 1, learned conv head.
 3. ✅ **Class conditioning** — Stage 2, additive embedding + CFG dropout.
+   Both were fixed and retrained on 2026-12-27; see
+   [`stage1_stage2_fixes.md`](stage1_stage2_fixes.md).
 4. ⏳ **ImageNet-100 RGB object-level** — Stage 3A (next).
 5. ⏳ **Image + video shared field** — Stage 3 follow-up.
 6. ⏳ **Audio / text projection heads** — later.
@@ -140,6 +142,9 @@ exercise it):
 * Train: `p_drop_cond = 0.1` already active (Stage 2).
 * Inference: classifier-free guidance with scale `s`:
   `pred_guided = pred_uncond + s * (pred_cond - pred_uncond)`
+* **Stage 2 result (CIFAR-10, 2026-12-27)**: class accuracy 27 / 43 / 56 / 65%
+  at `s = 1 / 2 / 3 / 5`. Fréchet distance is lowest at 2–3, and colours start
+  to oversaturate at 5. Default is `s = 3`.
 * **Required Stage 3 sweep**: `s ∈ {0.0, 1.0, 2.0, 4.0, 7.5}`.
 * Report: per-class grid + descriptor distance to train + per-class
   fidelity (if available).
@@ -189,7 +194,12 @@ just for Chladni.
 
 > Substrate-self-stratified ImageNet-100 anchor (RunPod B200×8, 2-3h).
 
-This is correct in direction but **monolithic**. Breaking it down:
+This is correct in direction but **monolithic**, so §4.2 breaks it down.
+
+> Update, 2026-12-27: self-stratified selection is now an untested
+> hypothesis, not a planned step. In a CIFAR-10 check it did no better than
+> random selection; see [`paper_v16_baseline.md`](paper_v16_baseline.md) §8.5.
+> Start 3A with a random or class-balanced subset.
 
 ### 4.2 New Stage 3: ImageNet-100 + controlled field generation
 
@@ -222,7 +232,8 @@ jump to 3B as a workaround.
   regions. Honest visual standard: a third party looking at
   `trained_sample.png` should be able to identify "this looks like an
   animal / vehicle / plant" *without being told the class*. This is
-  the bar Stage 1/2 explicitly did not clear.
+  the bar the May Stage 1/2 runs did not clear. The December runs clear it
+  for some CIFAR-10 classes only (trucks, ships, horses).
 * Class conditioning (Stage 2 carryover) is now class-faithful, not
   just color-tone shift.
 
