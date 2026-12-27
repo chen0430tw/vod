@@ -105,7 +105,7 @@ _native_mod.AUDIO_SIZE = (
 
 from vod_minimal.blocky_scattering import build_blocky_scattering_batch
 from vod_minimal.diffusion import (
-    diffusion_loss, ddim_sample, make_schedule, q_sample,
+    diffusion_loss, ddim_sample, make_schedule, make_shifted_cosine_schedule, q_sample,
 )
 from vod_minimal.metrics import artifact_metrics, descriptor
 from vod_minimal.native import (
@@ -123,6 +123,7 @@ DESCRIPTOR_KEYS = ("amplitude", "phase", "frequency", "compression", "salience",
 # places — v5 makes prediction type a CLI arg with a single source of
 # truth).
 PREDICTION_TYPE = "x_0"
+SAMPLE_STEPS = 100  # set from --sample-steps
 
 
 class _NullCtx:
@@ -146,6 +147,14 @@ def rescale_schedule_zero_snr(schedule):
     a = (a - a_last) / (a0 - a_last) * a0
     a = torch.clamp(a, min=0.0, max=1.0)
     return dataclasses.replace(schedule, alphas_cumprod=a)
+
+
+def build_schedule(args):
+    """Noise schedule described by the parsed (or checkpointed) arguments."""
+    if args.noise_schedule == "shifted_cosine":
+        return make_shifted_cosine_schedule(args.diffusion_steps, args.noise_shift)
+    schedule = make_schedule(num_steps=args.diffusion_steps)
+    return rescale_schedule_zero_snr(schedule) if args.zero_terminal_snr else schedule
 
 
 def v_target(x_0, t, schedule, noise):
@@ -533,10 +542,10 @@ def _load_local_imagefolder(args, rng) -> np.ndarray:
         raise SystemExit(f"[data] no images under {args.data_dir!r}")
     n = min(args.train_n, len(paths))
     sel = rng.choice(len(paths), size=n, replace=False)
-    out = np.empty((n, args.image_size, args.image_size), dtype=np.float32)
+    out = np.empty((n, args.image_size, args.image_size, 3), dtype=np.float32)
     for i, si in enumerate(sel):
-        img = Image.open(paths[int(si)]).convert("L")
-        img = img.resize((args.image_size, args.image_size))
+        img = Image.open(paths[int(si)]).convert("RGB")
+        img = img.resize((args.image_size, args.image_size), Image.BILINEAR)
         out[i] = np.asarray(img, dtype=np.float32) / 127.5 - 1.0
     print(f"[data] local imagefolder loaded: shape={out.shape} "
           f"range=[{out.min():.3f}, {out.max():.3f}] "
@@ -550,7 +559,7 @@ def build_batched_targets(args, device, rng):
     if args.dataset == "cifar10":
         images_np_arr, labels_np = _load_cifar10_rgb(args, rng)
     else:
-        raise SystemExit(f"--dataset {args.dataset!r} not supported in rgb64 yet")
+        images_np_arr = _load_local_imagefolder(args, rng)
 
     images_np = [images_np_arr[i] for i in range(images_np_arr.shape[0])]
 
@@ -566,10 +575,56 @@ def build_batched_targets(args, device, rng):
     return {"image": images_t, "video": videos_t}, images_np
 
 
+def pretrain_and_freeze_autoencoder(m, args, device, batched_targets, steps):
+    """Two-stage mode, stage 1: fit the enc/dec heads on reconstruction only
+    for `steps` (0 when resuming with trained heads), then freeze them.
+    Returns (all train latents, final reconstruction MSE)."""
+    heads = [m.enc_image, m.enc_video, m.dec_image, m.dec_video]
+    params = [p for h in heads for p in h.parameters()]
+    opt = torch.optim.AdamW(params, lr=args.ae_lr, weight_decay=args.weight_decay)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+        opt, T_max=max(1, steps), eta_min=args.ae_lr * args.cosine_eta_floor)
+    n = batched_targets["image"].shape[0]
+    src = batched_targets["image"].device
+    gen = torch.Generator(device="cpu").manual_seed(args.seed + 11)
+
+    def recon_loss(targets):
+        u = batched_encode(m, targets)
+        rec = batched_decode(m, u)
+        return u, (F.mse_loss(rec["image"], targets["image"])
+                   + F.mse_loss(rec["video"], targets["video"])) / 2
+
+    t0 = time.time()
+    for step in range(steps):
+        idx = torch.randint(n, (min(args.minibatch_size, n),), generator=gen).to(src)
+        targets = {k: v.index_select(0, idx).to(device) for k, v in batched_targets.items()}
+        opt.zero_grad(set_to_none=True)
+        _, loss = recon_loss(targets)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(params, 1.0)
+        opt.step()
+        sched.step()
+        if (step + 1) % max(1, steps // 5) == 0:
+            print(f"  [ae] step={step+1}/{steps}  L_recon={loss.item():.5f}", flush=True)
+    for p in params:
+        p.requires_grad_(False)
+
+    latents, total = [], 0.0
+    with torch.no_grad():
+        for i in range(0, n, 64):
+            targets = {k: v[i:i + 64].to(device) for k, v in batched_targets.items()}
+            u, loss = recon_loss(targets)
+            latents.append(u)
+            total += loss.item() * u.shape[0]
+    print(f"[ae] frozen after {time.time() - t0:.1f}s  full-set L_recon={total / n:.5f}", flush=True)
+    return torch.cat(latents), total / n
+
+
 def train_model(args, device, batched_targets):
     cfg = NativeVODConfig(
         channels=args.channels, hidden=args.hidden,
         denoise_steps=4, backbone="unet", time_dim=args.time_dim,
+        global_attention=args.global_attention,
     )
     m = NativeVOD(cfg).to(device)
     # Stage-1 RGB64: replace enc/dec heads to handle RGB (H, W, 3) input/output.
@@ -602,14 +657,35 @@ def train_model(args, device, batched_targets):
     # Fix G: cudnn benchmark + bf16 autocast on CUDA. Latent stats EMA
     # stays in fp32 (autocast contexts only convert eligible ops; .item()
     # on bf16 tensors loses precision so we cast back inside the EMA).
+    # Two-stage mode: the latent distribution must be final BEFORE the fixed
+    # scaling factor is measured, otherwise the encoder drifts away from
+    # unit std during joint training.
+    latents = None
+    if args.ae_steps > 0:
+        if args.w_weak > 0 or not args.use_fixed_scaling:
+            raise SystemExit("two-stage training needs fixed scaling and "
+                             "--w-weak 0; pass --ae-steps 0 for joint training")
+        if args.resume:
+            ck = torch.load(args.resume, map_location=device)
+            if ck["args"].get("ae_steps", 0) <= 0:
+                raise SystemExit("checkpoint comes from joint training; "
+                                 "resume it with --ae-steps 0")
+            m.load_state_dict(ck["model"])
+        latents, frozen_recon = pretrain_and_freeze_autoencoder(
+            m, args, device, batched_targets,
+            steps=0 if args.resume else args.ae_steps)
     use_amp = (device.type == "cuda") and args.amp
     if use_amp:
         torch.backends.cudnn.benchmark = True
         print(f"[train] AMP enabled: bf16 autocast + cudnn.benchmark=True", flush=True)
 
-    schedule = make_schedule(num_steps=args.diffusion_steps).to(device)
+    schedule = build_schedule(args).to(device)
+    print(f"[train] noise schedule: {args.noise_schedule}  steps={schedule.num_steps}  "
+          f"α_bar[-1]={float(schedule.alphas_cumprod[-1]):.6f}  "
+          f"α_bar[0]={float(schedule.alphas_cumprod[0]):.6f}", flush=True)
     # Fix M (v10): weight_decay 10× higher to counter T=1 overfit pressure.
-    opt = torch.optim.AdamW(m.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    opt = torch.optim.AdamW([p for p in m.parameters() if p.requires_grad],
+                            lr=args.lr, weight_decay=args.weight_decay)
 
     # Fix H: minibatch loop. One "epoch" = one full pass through the
     # dataset; steps_per_epoch = ceil(train_n / minibatch_size). Cosine
@@ -632,18 +708,16 @@ def train_model(args, device, batched_targets):
     ) if args.lr_schedule == "cosine" else None
     stats = LatentStats(ema_decay=0.99)  # kept for ckpt back-compat, not used
 
-    # Fix Q (v11): rescale schedule to zero terminal SNR (Lin 2023 §3.1).
-    # Idempotent — safe to call multiple times. Done BEFORE any sampling.
-    if args.zero_terminal_snr:
-        schedule = rescale_schedule_zero_snr(schedule)
-        print(f"[train] schedule rescaled: α_bar[-1]={float(schedule.alphas_cumprod[-1]):.6f}  "
-              f"α_bar[0]={float(schedule.alphas_cumprod[0]):.6f}", flush=True)
-
     # Fix P (v11): LDM-style fixed scaling factor (Rombach 2022 / SD 0.18215).
     # Encode `--scale-fit-n` train samples ONCE → compute global std →
     # freeze 1/std as `scaling`. NO mean shift (LDM doesn't either). NO EMA.
     scaling = 1.0
-    if args.use_fixed_scaling:
+    if latents is not None:
+        scaling = 1.0 / max(float(latents.std()), 1e-6)
+        latents = latents * scaling
+        print(f"[train] two-stage scaling={scaling:.4f}  "
+              f"scaled latent std={float(latents.std()):.4f}", flush=True)
+    elif args.use_fixed_scaling:
         with torch.no_grad():
             n_fit = min(args.scale_fit_n, train_n)
             fit_idx = torch.arange(n_fit, device=device)
@@ -705,6 +779,14 @@ def train_model(args, device, batched_targets):
     start_ep = 0
     if args.resume:
         ck = torch.load(args.resume, map_location=device)
+        # Checkpoints from before --noise-schedule used the linear one.
+        was = {"noise_schedule": "linear", **ck.get("args", {})}
+        keys = ["noise_schedule", "diffusion_steps",
+                "noise_shift" if args.noise_schedule == "shifted_cosine" else "zero_terminal_snr"]
+        changed = [k for k in keys if was.get(k) != getattr(args, k)]
+        if changed:
+            raise SystemExit("--resume: checkpoint used a different noise schedule: " + ", ".join(
+                f"{k}={was.get(k)} (now {getattr(args, k)})" for k in changed))
         m.load_state_dict(ck["model"])
         opt.load_state_dict(ck["opt"])
         if lr_scheduler is not None and ck.get("lr_scheduler") is not None:
@@ -712,6 +794,9 @@ def train_model(args, device, batched_targets):
         stats.mean = ck["stats_mean"]
         stats.std = ck["stats_std"]
         stats.initialized = ck.get("stats_initialized", True)
+        if ema_shadow is not None:
+            saved = ck.get("ema") or dict(m.named_parameters())
+            ema_shadow = {n: saved[n].detach().clone() for n in ema_shadow}
         start_ep = int(ck["ep"]) + 1
         print(f"[train] resumed from {args.resume} at ep={start_ep}", flush=True)
 
@@ -728,6 +813,8 @@ def train_model(args, device, batched_targets):
             "stats_std": stats.std,
             "stats_initialized": stats.initialized,
             "args": vars(args),
+            "scaling": scaling,
+            "ema": ema_shadow,
         }, path)
 
     t0 = time.time()
@@ -759,9 +846,12 @@ def train_model(args, device, batched_targets):
 
             opt.zero_grad(set_to_none=True)
             with autocast_ctx:
-                x_0_live = batched_encode(m, mb_targets)
+                if latents is None:
+                    x_0_live = batched_encode(m, mb_targets)
                 # Fix P (v11): fixed scaling, NO EMA, NO mean shift.
-                if args.use_fixed_scaling:
+                if latents is not None:
+                    x_0_for_diff = latents.index_select(0, idx)
+                elif args.use_fixed_scaling:
                     x_0_for_diff = x_0_live.detach() * scaling
                 else:
                     stats.update(x_0_live.float())
@@ -771,10 +861,13 @@ def train_model(args, device, batched_targets):
                     L_diff = v_loss(m, x_0_for_diff, schedule)
                 else:
                     L_diff = diffusion_loss(m, x_0_for_diff, schedule, prediction=PREDICTION_TYPE)
-                rec = batched_decode(m, x_0_live)
-                L_recon_img = F.mse_loss(rec["image"], mb_targets["image"])
-                L_recon_vid = F.mse_loss(rec["video"], mb_targets["video"])
-                L_recon = (L_recon_img + L_recon_vid) / 2
+                if latents is not None:   # enc/dec frozen: constant
+                    L_recon = torch.tensor(frozen_recon, device=device)
+                else:
+                    rec = batched_decode(m, x_0_live)
+                    L_recon_img = F.mse_loss(rec["image"], mb_targets["image"])
+                    L_recon_vid = F.mse_loss(rec["video"], mb_targets["video"])
+                    L_recon = (L_recon_img + L_recon_vid) / 2
                 # Fix R (v11): auxiliary weak decoder forces all latent
                 # channels to carry mutual info (anti posterior collapse).
                 L_weak = torch.tensor(0.0, device=device)
@@ -854,10 +947,10 @@ def sample_decoded_images(model, schedule, stats, n, seed, device):
     shape = (n, LATENT_T, LATENT_HW, LATENT_HW, model.config.channels)
     # Fix Q (v11): v-prediction sampler if active.
     if PREDICTION_TYPE == "v":
-        x_norm = v_ddim_sample(model, shape, schedule, num_steps=50,
+        x_norm = v_ddim_sample(model, shape, schedule, num_steps=SAMPLE_STEPS,
                                 device=device, generator=g)
     else:
-        x_norm = ddim_sample(model, shape, schedule, num_steps=50,
+        x_norm = ddim_sample(model, shape, schedule, num_steps=SAMPLE_STEPS,
                               device=device, generator=g, prediction=PREDICTION_TYPE)
     # Fix P (v11): if model carries scaling, divide by it; else use EMA stats.
     scaling = getattr(model, "v11_scaling", None)
@@ -939,18 +1032,38 @@ def main():
                    help="Fix P: # of samples used to compute the empirical "
                         "std for the LDM scaling factor.")
     p.add_argument("--zero-terminal-snr", action="store_true", default=True,
-                   help="Fix Q (v11): rescale schedule so α_bar[-1]=0 "
+                   help="Fix Q (v11): rescale the linear schedule so α_bar[-1]=0 "
                         "(Lin 2023 / arXiv:2305.08891). Default ON.")
     p.add_argument("--no-zero-terminal-snr", dest="zero_terminal_snr",
                    action="store_false")
-    p.add_argument("--w-weak", type=float, default=0.5,
-                   help="Fix R (v11): auxiliary weak decoder loss weight.")
+    p.add_argument("--w-weak", type=float, default=0.0,
+                   help="Fix R (v11): auxiliary weak decoder loss weight. "
+                        "Joint training only (--ae-steps 0).")
     p.add_argument("--use-field-lift", action="store_true", default=True,
                    help="Fix S (v15): replace enc_image/enc_video Linear(1,C) "
                         "with FieldLift+Linear(8,C). Default ON.")
     p.add_argument("--no-field-lift", dest="use_field_lift",
                    action="store_false")
-    p.add_argument("--diffusion-steps", type=int, default=200)
+    p.add_argument("--ae-steps", type=int, default=3000,
+                   help="two-stage mode: train enc/dec alone for N steps, "
+                        "freeze them, measure the latent scaling, then train "
+                        "only the denoiser. 0 = joint training, where the "
+                        "encoder drifts to ~4x the std the scaling assumes.")
+    p.add_argument("--ae-lr", type=float, default=1e-3)
+    p.add_argument("--global-attention", action=argparse.BooleanOptionalAction,
+                   default=True,
+                   help="self-attention at the UNet bottleneck; without it no "
+                        "output pixel can see the whole 64x64 image.")
+    p.add_argument("--noise-schedule", choices=["shifted_cosine", "linear"],
+                   default="shifted_cosine",
+                   help="linear is the old schedule; it washes out image-wide colour.")
+    p.add_argument("--noise-shift", type=float, default=2.0,
+                   help="sigma/alpha multiplier of shifted_cosine; larger = more "
+                        "steps at high noise.")
+    p.add_argument("--diffusion-steps", type=int, default=None,
+                   help="default: 1000 for shifted_cosine, 200 for linear.")
+    p.add_argument("--sample-steps", type=int, default=100,
+                   help="DDIM steps used for the generated samples.")
     p.add_argument("--time-dim", type=int, default=64)
     p.add_argument("--hidden", type=int, default=32)
     p.add_argument("--channels", type=int, default=4)
@@ -993,8 +1106,11 @@ def main():
                         "from PyTorch caching allocator GPU shadow on "
                         "shared 20GB cgroup login nodes.")
     args = p.parse_args()
-    global PREDICTION_TYPE
+    global PREDICTION_TYPE, SAMPLE_STEPS
     PREDICTION_TYPE = args.prediction
+    SAMPLE_STEPS = args.sample_steps
+    if args.diffusion_steps is None:
+        args.diffusion_steps = 1000 if args.noise_schedule == "shifted_cosine" else 200
 
     # Real-image smoke: monkeypatch LATENT_HW to the requested image size
     # BEFORE NativeVOD instantiation. We also re-bind the module-level
@@ -1034,6 +1150,7 @@ def main():
     cfg = NativeVODConfig(
         channels=args.channels, hidden=args.hidden,
         denoise_steps=4, backbone="unet", time_dim=args.time_dim,
+        global_attention=args.global_attention,
     )
     untrained_model = NativeVOD(cfg).to(device)
     if args.use_field_lift:
@@ -1105,11 +1222,12 @@ def main():
 
     payload = {
         "date": datetime.now().isoformat(),
-        "version": "real-image-smoke: v16-A-O+P+Q+R+S' on CIFAR-10 grayscale 32×32",
+        "version": f"real-image-rgb: {args.dataset} RGB {args.image_size}×{args.image_size}",
         "device": str(device),
         "train_args": vars(args),
-        "sampler": {"type": "DDIM", "prediction": "x_0", "eta": 0.0,
-                    "num_steps": 50, "schedule_steps": args.diffusion_steps},
+        "sampler": {"type": "DDIM", "prediction": args.prediction, "eta": 0.0,
+                    "num_steps": args.sample_steps, "schedule_steps": args.diffusion_steps,
+                    "noise_schedule": args.noise_schedule, "noise_shift": args.noise_shift},
         "latent_stats": {"mean": stats.mean, "std": stats.std},
         "metrics": {
             "per_source": metrics_per_source,
@@ -1125,7 +1243,7 @@ def main():
     print(f"[output] JSON -> {args.report_out}", flush=True)
 
     md = [
-        "# VOD Real-Image Smoke Report (CIFAR-10 grayscale)\n\n",
+        f"# VOD Real-Image Smoke Report ({args.dataset} RGB)\n\n",
         f"**Date**: {payload['date']}\n",
         f"**Version**: {payload['version']}\n",
         f"**Device**: {device}\n",

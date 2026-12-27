@@ -17,8 +17,8 @@ position grid before a per-voxel MLP). It is kept for ablation under
 
 `UNetDenoiser` is the new default backbone. It is a small 3-level
 spatial UNet over (H, W) with a single 1-D convolution along T at the
-bottleneck for multi-frame context. No self-attention. No new
-pip dependency. Replicate-padding is used to align the latent grid to
+bottleneck for multi-frame context, plus optional spatial self-attention
+there (off by default). No new pip dependency. Replicate-padding is used to align the latent grid to
 multiples of 4 when needed.
 
 Both backbones operate on the SAME features (u_noisy, smooth3,
@@ -113,6 +113,37 @@ class _ConvBlock(nn.Module):
         return x
 
 
+class _GlobalAttention(nn.Module):
+    """Residual multi-head self-attention over all (H, W) positions.
+
+    The convolutions alone see at most 49 px, so without this a 64x64 field
+    has no path relating its opposite sides. Normalisation is per position
+    (LayerNorm over channels) so the field-wide mean stays visible. The output
+    projection starts at zero: the block is an identity at initialisation.
+    """
+
+    def __init__(self, ch: int, head_dim: int = 64):
+        super().__init__()
+        self.heads = max(1, ch // head_dim)
+        self.norm = nn.LayerNorm(ch)
+        self.qkv = nn.Linear(ch, 3 * ch)
+        self.proj = nn.Linear(ch, ch)
+        nn.init.zeros_(self.proj.weight)
+        nn.init.zeros_(self.proj.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, c, h, w = x.shape
+        tokens = x.flatten(2).transpose(1, 2)                     # (B, HW, C)
+        q, k, v = (
+            self.qkv(self.norm(tokens))
+            .view(b, h * w, 3, self.heads, c // self.heads)
+            .permute(2, 0, 3, 1, 4)
+        )
+        out = F.scaled_dot_product_attention(q, k, v)             # (B, heads, HW, C/heads)
+        out = self.proj(out.transpose(1, 2).reshape(b, h * w, c))
+        return x + out.transpose(1, 2).view(b, c, h, w)
+
+
 class UNetDenoiser(nn.Module):
     """Small 3-level spatial UNet with 1-D temporal mixing at bottleneck.
 
@@ -134,6 +165,7 @@ class UNetDenoiser(nn.Module):
         temporal-1d: rearrange to (B, 4*hidden, T, H/4 * W/4)
                      -> Conv1d along T (kernel=3, replicate pad)
                      -> rearrange back
+        attn:  optional global self-attention over (H/4, W/4)
         up2:   Upsample(2x) + concat(skip down2)
                               + ConvBlock(4*hidden + 2*hidden, 2*hidden)
         up1:   Upsample(2x) + concat(skip down1)
@@ -148,6 +180,7 @@ class UNetDenoiser(nn.Module):
         hidden: int = 32,
         position_dims: int = 3,
         extra_dims: int = 0,
+        global_attention: bool = False,
     ):
         super().__init__()
         if hidden < 1:
@@ -174,6 +207,14 @@ class UNetDenoiser(nn.Module):
         self.up2 = _ConvBlock(4 * hidden + 2 * hidden, 2 * hidden)
         self.up1 = _ConvBlock(2 * hidden + hidden, hidden)
         self.out_conv = nn.Conv2d(hidden, channels, 1)
+
+        # Only registered when enabled, so default state_dict keys are
+        # unchanged. fork_rng keeps every other weight's seeded init the
+        # same with and without attention.
+        self.attn = None
+        if global_attention:
+            with torch.random.fork_rng(devices=[]):
+                self.attn = _GlobalAttention(4 * hidden)
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:
         """features: (B, T, H, W, 3*C + position_dims). Output: (B, T, H, W, C)."""
@@ -206,6 +247,9 @@ class UNetDenoiser(nn.Module):
         bot_t = self.temporal_act(self.temporal_conv(bot_t))
         bot_back = bot_t.reshape(b, hh * ww, bc, t).permute(0, 2, 3, 1)    # (B, 4h, T, H'/4*W'/4)
         bot_back = bot_back.reshape(b, bc, t, hh, ww).permute(0, 2, 1, 3, 4).reshape(bh, bc, hh, ww)
+
+        if self.attn is not None:
+            bot_back = self.attn(bot_back)
 
         # Up path with skip-concat
         u2 = F.interpolate(bot_back, scale_factor=2, mode="nearest")
