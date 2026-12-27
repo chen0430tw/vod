@@ -160,3 +160,35 @@ class TestNativeVODBackboneSwitch:
 
         for name, p in m.named_parameters():
             assert torch.isfinite(p).all(), f"non-finite param after smoke: {name}"
+
+
+class TestGlobalAttention:
+    @staticmethod
+    def _pair():
+        models = []
+        for enabled in (False, True):
+            torch.manual_seed(0)
+            models.append(UNetDenoiser(channels=2, hidden=16, global_attention=enabled))
+        return models
+
+    def test_disabled_by_default_and_other_weights_are_unchanged(self):
+        plain, attn = (m.state_dict() for m in self._pair())
+        assert not NativeVODConfig().global_attention
+        assert not any("attn" in k for k in plain)
+        assert set(attn) - set(plain) == {
+            f"attn.{layer}.{kind}" for layer in ("norm", "qkv", "proj")
+            for kind in ("weight", "bias")}
+        assert all(torch.equal(plain[k], attn[k]) for k in plain)
+
+    def test_is_identity_at_initialisation(self):
+        plain, attn = self._pair()
+        x = torch.randn(2, 1, 16, 16, 9)
+        assert torch.allclose(plain(x), attn(x))
+
+    def test_corner_influences_opposite_corner_only_with_attention(self):
+        for model, reaches in zip(self._pair(), (False, True)):
+            if model.attn is not None:
+                torch.nn.init.normal_(model.attn.proj.weight, std=0.1)
+            x = torch.randn(1, 1, 64, 64, 9, requires_grad=True)
+            model(x)[0, 0, 0, 0].sum().backward()
+            assert bool(x.grad[0, 0, -4:, -4:].abs().sum() > 0) is reaches

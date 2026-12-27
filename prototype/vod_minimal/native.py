@@ -160,6 +160,7 @@ class NativeVODConfig:
     backbone: str = "unet"      # "unet" (default) or "mlp" (legacy ablation)
     time_dim: int = 0           # >0 enables time-conditioned denoise for diffusion training
     architecture_version: str = ARCHITECTURE_VERSION
+    global_attention: bool = False  # unet only: self-attention at the bottleneck
 
     def to_dict(self) -> dict[str, Any]:
         return {f.name: getattr(self, f.name) for f in fields(self)}
@@ -247,6 +248,7 @@ class NativeVOD(nn.Module):
         elif config.backbone == "unet":
             self.denoiser = UNetDenoiser(
                 channels=c, hidden=config.hidden, extra_dims=config.time_dim,
+                global_attention=config.global_attention,
             )
         else:
             raise ValueError(

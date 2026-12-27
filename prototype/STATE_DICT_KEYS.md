@@ -49,6 +49,7 @@ or enabled — the same 10 top-level entries always exist.
 | `denoiser.up1.conv1.{weight,bias}` | |
 | `denoiser.up1.conv2.{weight,bias}` | |
 | `denoiser.out_conv.{weight,bias}` | `nn.Conv2d 1×1` to channels |
+| `denoiser.attn.{norm,qkv,proj}.{weight,bias}` | bottleneck self-attention; only with `global_attention=True` |
 
 `pool1`, `pool2`, `act`, `temporal_act` have no parameters.
 
