@@ -61,6 +61,10 @@ is the next milestone (see Roadmap).
 
 ## News
 
+- **2026-12-28** — Stage 1 tuned: Fréchet distance 6.9 → 4.7 with a larger
+  noise shift, a wider model (21.2M parameters) and a longer run. These are the
+  new defaults of `run_real_image_rgb64.py`. Stage 2 is not retuned yet. The
+  paper draft now reports the December results.
 - **2026-12-27** — Stage 1 and Stage 2 fixed. The May runs passed their
   checks but produced blurry colour regions, because of latent scaling
   drift, a limited receptive field and a noise schedule that skipped the
@@ -247,7 +251,7 @@ Research milestones (quality gates, not engineering Phases):
 | DDPM/DDIM — unconditional generation pipeline | **done** |
 | Unconditional sample fidelity — crisp Chladni samples (v16) | **done** (PASS 5/5) |
 | Scaling — hidden ≥ 128, 32-64 spatial, 50,000 training images | **done** (Stage 1) |
-| Real-image transfer — RGB 64×64 unconditional (Stage 1) | **done** for colour and layout; objects still blurry |
+| Real-image transfer — RGB 64×64 unconditional (Stage 1) | **done** for colour and layout; some objects recognisable, still blurry |
 | Conditional generation — class label additive embedding (Stage 2) | **done** (56% class accuracy at guidance 3) |
 | **Stage 3 — ImageNet-100 + controlled field generation** | **active focus** |
 

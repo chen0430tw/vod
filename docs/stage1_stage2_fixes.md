@@ -6,9 +6,9 @@ and `run_real_image_rgb64_cond.py` (Stage 2, class-conditional), CIFAR-10
 upsampled to 64×64.
 
 This replaces the sample-quality conclusions of the 2026-05-07 Stage 1/2
-results in [`paper_v16_baseline.md`](paper_v16_baseline.md) §6–§7 and
-[`report_to_codex_stage1_stage2.md`](report_to_codex_stage1_stage2.md). Those
-numbers are kept as a record of the original runs.
+results in [`report_to_codex_stage1_stage2.md`](report_to_codex_stage1_stage2.md),
+which is kept as a record. The [paper draft](paper_v16_baseline.md) §6–§7
+reports the results below.
 
 ## Summary
 

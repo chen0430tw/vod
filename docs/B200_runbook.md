@@ -210,8 +210,9 @@ the full Stage 3 plan.
 5. **No 17B at first round** — guide §0.2.
 6. **Carry over the Stage 1/2 fixes** — any new trainer must freeze the
    encoder/decoder before measuring the latent scaling, let the denoiser see
-   the whole image, and use the shifted cosine schedule. Raise the shift with
-   resolution. See [`stage1_stage2_fixes.md`](stage1_stage2_fixes.md).
+   the whole image, and use the shifted cosine schedule. Stage 1 did best with
+   shift 4 at 64 px; raise it with resolution. Choose the learning rate from
+   full-length runs, because short runs favoured one that was too high. See [`stage1_stage2_fixes.md`](stage1_stage2_fixes.md).
 7. **Do not trust PASS alone** — it also passed for grey samples. Compare
    per-image colour variation with real images, and look at samples that are
    not contrast-stretched.

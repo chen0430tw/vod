@@ -79,7 +79,8 @@ Each stage is independently validated before the next is started.
    §5 of paper).
 2. ✅ **Real RGB 64×64 unconditional** — Stage 1, learned conv head.
 3. ✅ **Class conditioning** — Stage 2, additive embedding + CFG dropout.
-   Both were fixed and retrained on 2026-12-27; see
+   Both were fixed and retrained on 2026-12-27, and Stage 1 was tuned on
+   2026-12-28; see
    [`stage1_stage2_fixes.md`](stage1_stage2_fixes.md).
 4. ⏳ **ImageNet-100 RGB object-level** — Stage 3A (next).
 5. ⏳ **Image + video shared field** — Stage 3 follow-up.
