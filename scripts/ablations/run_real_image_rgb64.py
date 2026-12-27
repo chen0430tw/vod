@@ -105,7 +105,7 @@ _native_mod.AUDIO_SIZE = (
 
 from vod_minimal.blocky_scattering import build_blocky_scattering_batch
 from vod_minimal.diffusion import (
-    diffusion_loss, ddim_sample, make_schedule, q_sample,
+    diffusion_loss, ddim_sample, make_schedule, make_shifted_cosine_schedule, q_sample,
 )
 from vod_minimal.metrics import artifact_metrics, descriptor
 from vod_minimal.native import (
@@ -123,6 +123,7 @@ DESCRIPTOR_KEYS = ("amplitude", "phase", "frequency", "compression", "salience",
 # places — v5 makes prediction type a CLI arg with a single source of
 # truth).
 PREDICTION_TYPE = "x_0"
+SAMPLE_STEPS = 100  # set from --sample-steps
 
 
 class _NullCtx:
@@ -146,6 +147,14 @@ def rescale_schedule_zero_snr(schedule):
     a = (a - a_last) / (a0 - a_last) * a0
     a = torch.clamp(a, min=0.0, max=1.0)
     return dataclasses.replace(schedule, alphas_cumprod=a)
+
+
+def build_schedule(args):
+    """Noise schedule described by the parsed (or checkpointed) arguments."""
+    if args.noise_schedule == "shifted_cosine":
+        return make_shifted_cosine_schedule(args.diffusion_steps, args.noise_shift)
+    schedule = make_schedule(num_steps=args.diffusion_steps)
+    return rescale_schedule_zero_snr(schedule) if args.zero_terminal_snr else schedule
 
 
 def v_target(x_0, t, schedule, noise):
@@ -670,7 +679,10 @@ def train_model(args, device, batched_targets):
         torch.backends.cudnn.benchmark = True
         print(f"[train] AMP enabled: bf16 autocast + cudnn.benchmark=True", flush=True)
 
-    schedule = make_schedule(num_steps=args.diffusion_steps).to(device)
+    schedule = build_schedule(args).to(device)
+    print(f"[train] noise schedule: {args.noise_schedule}  steps={schedule.num_steps}  "
+          f"α_bar[-1]={float(schedule.alphas_cumprod[-1]):.6f}  "
+          f"α_bar[0]={float(schedule.alphas_cumprod[0]):.6f}", flush=True)
     # Fix M (v10): weight_decay 10× higher to counter T=1 overfit pressure.
     opt = torch.optim.AdamW([p for p in m.parameters() if p.requires_grad],
                             lr=args.lr, weight_decay=args.weight_decay)
@@ -695,13 +707,6 @@ def train_model(args, device, batched_targets):
         opt, T_max=total_steps, eta_min=args.lr * args.cosine_eta_floor,
     ) if args.lr_schedule == "cosine" else None
     stats = LatentStats(ema_decay=0.99)  # kept for ckpt back-compat, not used
-
-    # Fix Q (v11): rescale schedule to zero terminal SNR (Lin 2023 §3.1).
-    # Idempotent — safe to call multiple times. Done BEFORE any sampling.
-    if args.zero_terminal_snr:
-        schedule = rescale_schedule_zero_snr(schedule)
-        print(f"[train] schedule rescaled: α_bar[-1]={float(schedule.alphas_cumprod[-1]):.6f}  "
-              f"α_bar[0]={float(schedule.alphas_cumprod[0]):.6f}", flush=True)
 
     # Fix P (v11): LDM-style fixed scaling factor (Rombach 2022 / SD 0.18215).
     # Encode `--scale-fit-n` train samples ONCE → compute global std →
@@ -774,6 +779,14 @@ def train_model(args, device, batched_targets):
     start_ep = 0
     if args.resume:
         ck = torch.load(args.resume, map_location=device)
+        # Checkpoints from before --noise-schedule used the linear one.
+        was = {"noise_schedule": "linear", **ck.get("args", {})}
+        keys = ["noise_schedule", "diffusion_steps",
+                "noise_shift" if args.noise_schedule == "shifted_cosine" else "zero_terminal_snr"]
+        changed = [k for k in keys if was.get(k) != getattr(args, k)]
+        if changed:
+            raise SystemExit("--resume: checkpoint used a different noise schedule: " + ", ".join(
+                f"{k}={was.get(k)} (now {getattr(args, k)})" for k in changed))
         m.load_state_dict(ck["model"])
         opt.load_state_dict(ck["opt"])
         if lr_scheduler is not None and ck.get("lr_scheduler") is not None:
@@ -934,10 +947,10 @@ def sample_decoded_images(model, schedule, stats, n, seed, device):
     shape = (n, LATENT_T, LATENT_HW, LATENT_HW, model.config.channels)
     # Fix Q (v11): v-prediction sampler if active.
     if PREDICTION_TYPE == "v":
-        x_norm = v_ddim_sample(model, shape, schedule, num_steps=50,
+        x_norm = v_ddim_sample(model, shape, schedule, num_steps=SAMPLE_STEPS,
                                 device=device, generator=g)
     else:
-        x_norm = ddim_sample(model, shape, schedule, num_steps=50,
+        x_norm = ddim_sample(model, shape, schedule, num_steps=SAMPLE_STEPS,
                               device=device, generator=g, prediction=PREDICTION_TYPE)
     # Fix P (v11): if model carries scaling, divide by it; else use EMA stats.
     scaling = getattr(model, "v11_scaling", None)
@@ -1019,7 +1032,7 @@ def main():
                    help="Fix P: # of samples used to compute the empirical "
                         "std for the LDM scaling factor.")
     p.add_argument("--zero-terminal-snr", action="store_true", default=True,
-                   help="Fix Q (v11): rescale schedule so α_bar[-1]=0 "
+                   help="Fix Q (v11): rescale the linear schedule so α_bar[-1]=0 "
                         "(Lin 2023 / arXiv:2305.08891). Default ON.")
     p.add_argument("--no-zero-terminal-snr", dest="zero_terminal_snr",
                    action="store_false")
@@ -1041,7 +1054,16 @@ def main():
                    default=True,
                    help="self-attention at the UNet bottleneck; without it no "
                         "output pixel can see the whole 64x64 image.")
-    p.add_argument("--diffusion-steps", type=int, default=200)
+    p.add_argument("--noise-schedule", choices=["shifted_cosine", "linear"],
+                   default="shifted_cosine",
+                   help="linear is the old schedule; it washes out image-wide colour.")
+    p.add_argument("--noise-shift", type=float, default=2.0,
+                   help="sigma/alpha multiplier of shifted_cosine; larger = more "
+                        "steps at high noise.")
+    p.add_argument("--diffusion-steps", type=int, default=None,
+                   help="default: 1000 for shifted_cosine, 200 for linear.")
+    p.add_argument("--sample-steps", type=int, default=100,
+                   help="DDIM steps used for the generated samples.")
     p.add_argument("--time-dim", type=int, default=64)
     p.add_argument("--hidden", type=int, default=32)
     p.add_argument("--channels", type=int, default=4)
@@ -1084,8 +1106,11 @@ def main():
                         "from PyTorch caching allocator GPU shadow on "
                         "shared 20GB cgroup login nodes.")
     args = p.parse_args()
-    global PREDICTION_TYPE
+    global PREDICTION_TYPE, SAMPLE_STEPS
     PREDICTION_TYPE = args.prediction
+    SAMPLE_STEPS = args.sample_steps
+    if args.diffusion_steps is None:
+        args.diffusion_steps = 1000 if args.noise_schedule == "shifted_cosine" else 200
 
     # Real-image smoke: monkeypatch LATENT_HW to the requested image size
     # BEFORE NativeVOD instantiation. We also re-bind the module-level
@@ -1201,7 +1226,8 @@ def main():
         "device": str(device),
         "train_args": vars(args),
         "sampler": {"type": "DDIM", "prediction": args.prediction, "eta": 0.0,
-                    "num_steps": 50, "schedule_steps": args.diffusion_steps},
+                    "num_steps": args.sample_steps, "schedule_steps": args.diffusion_steps,
+                    "noise_schedule": args.noise_schedule, "noise_shift": args.noise_shift},
         "latent_stats": {"mean": stats.mean, "std": stats.std},
         "metrics": {
             "per_source": metrics_per_source,

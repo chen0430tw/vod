@@ -83,3 +83,49 @@ def test_weak_decoder_is_rejected_in_two_stage_mode(trained):
     cwd, script, _ = trained
     result = _run(cwd, script, "--ae-steps", "20", "--epochs", "1", "--w-weak", "0.5")
     assert result.returncode != 0 and "--ae-steps 0" in result.stderr
+
+
+def test_resume_rejects_a_different_noise_schedule(trained):
+    cwd, script, stdout = trained
+    assert "noise schedule: shifted_cosine  steps=1000  α_bar[-1]=0.000000" in stdout
+    result = _run(cwd, script, "--ae-steps", "20", "--epochs", "3", "--resume", "ckpt/v8_ep2.pt",
+                  "--noise-schedule", "linear")
+    assert result.returncode != 0 and "different noise schedule" in result.stderr
+
+
+_GUIDANCE_CHECK = """
+import sys, types
+sys.path.insert(0, sys.argv[1])
+import torch
+import run_real_image_rgb64_cond as R
+calls = []
+class Fake:
+    # v depends on the class, so guidance has a known effect; 0 stands for "no class".
+    def denoise(self, x, *, t, cond=None):
+        calls.append(cond is None)
+        c = torch.zeros(len(x)) if cond is None else cond.float()
+        return c.view(-1, 1).expand_as(x)
+s = R.make_shifted_cosine_schedule(50, 2.0)
+def sample(cond, w):
+    calls.clear()
+    x = R.v_ddim_sample_cond(Fake(), (2, 4), s, num_steps=5, device="cpu", dtype=torch.float32,
+                             generator=torch.Generator().manual_seed(0), cond=cond, guidance=w)
+    return x, list(calls)
+one = torch.tensor([1, 2])
+plain, n1 = sample(one, 1.0)
+guided, n3 = sample(one, 3.0)
+tripled, _ = sample(3 * one, 1.0)
+assert n1 == [False] * 5 and n3 == [False, True] * 5
+assert torch.allclose(guided, tripled, atol=1e-5) and not torch.allclose(guided, plain)
+a, n = sample(None, 3.0)
+assert n == [True] * 5
+"""
+
+
+def test_guidance_extrapolates_from_the_unconditional_prediction(tmp_path):
+    (tmp_path / "datasets.py").write_text(_FAKE_DATASETS, encoding="utf-8")
+    result = subprocess.run([sys.executable, "-c", _GUIDANCE_CHECK, str(_SCRIPTS)],
+                            cwd=tmp_path, capture_output=True, text=True, encoding="utf-8",
+                            env={**os.environ, "PYTHONPATH": str(tmp_path), "PYTHONUTF8": "1",
+                                 "OMP_NUM_THREADS": "2"}, timeout=120)
+    assert result.returncode == 0, result.stderr

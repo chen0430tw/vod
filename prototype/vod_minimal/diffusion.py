@@ -27,7 +27,7 @@ import torch.nn.functional as F
 
 @dataclass(frozen=True)
 class NoiseSchedule:
-    """Linear β schedule with precomputed α and α_bar."""
+    """Discrete noise schedule with precomputed α and α_bar."""
     num_steps: int
     betas: torch.Tensor          # (T_diff,)
     alphas: torch.Tensor         # (T_diff,)
@@ -50,6 +50,32 @@ def make_schedule(num_steps: int = 200, beta_start: float = 1e-4,
     return NoiseSchedule(
         num_steps=num_steps,
         betas=betas.to(torch.float32),
+        alphas=alphas.to(torch.float32),
+        alphas_cumprod=alphas_cumprod.to(torch.float32),
+    )
+
+
+def make_shifted_cosine_schedule(num_steps: int = 1000, shift: float = 2.0) -> NoiseSchedule:
+    """Cosine schedule with sigma/alpha multiplied by `shift`; ends at pure noise.
+
+    A pattern that is constant over N latent cells has N times the SNR of a
+    single cell, so image-wide colour and layout are decided at much higher
+    noise than fine detail. The linear 200-step schedule skips that range:
+    its first sampling step already lands where the image mean is visible, and
+    samples collapse towards the average colour. `shift` moves more steps to
+    high noise; it should grow with resolution (Hoogeboom 2023,
+    arXiv:2301.11093, uses the ratio to a 32-64 px reference).
+    """
+    if num_steps < 2 or shift <= 0:
+        raise ValueError(f"need num_steps >= 2 and shift > 0, got {num_steps}, {shift}")
+    u = torch.arange(1, num_steps + 1, dtype=torch.float64) / num_steps
+    ratio = shift * torch.tan(u * math.pi / 2)
+    alphas_cumprod = 1.0 / (1.0 + ratio ** 2)
+    alphas_cumprod[-1] = 0.0
+    alphas = alphas_cumprod / torch.cat([alphas_cumprod.new_ones(1), alphas_cumprod[:-1]])
+    return NoiseSchedule(
+        num_steps=num_steps,
+        betas=(1.0 - alphas).to(torch.float32),
         alphas=alphas.to(torch.float32),
         alphas_cumprod=alphas_cumprod.to(torch.float32),
     )
