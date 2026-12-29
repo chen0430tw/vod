@@ -213,6 +213,8 @@ the full Stage 3 plan.
    the whole image, and use the shifted cosine schedule. Stage 1 did best with
    shift 4 at 64 px; raise it with resolution. Choose the learning rate from
    full-length runs, because short runs favoured one that was too high. See [`stage1_stage2_fixes.md`](stage1_stage2_fixes.md).
+   Train on images that are natively at least the target size: enlarged ones give
+   blurry samples. See [`high_resolution_trials.md`](high_resolution_trials.md).
 7. **Do not trust PASS alone** — it also passed for grey samples. Compare
    per-image colour variation with real images, and look at samples that are
    not contrast-stretched.

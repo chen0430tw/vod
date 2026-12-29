@@ -31,6 +31,10 @@ Stage 1 was then [tuned](#stage-1-tuning): a larger noise shift, a wider model
 and a longer run lowered its Fréchet distance from 6.9 to 4.7. Stage 2 has not
 been retuned and still uses the earlier settings, including `--noise-shift 2`.
 
+The remaining blur comes mainly from the training images, which are 32 px images
+enlarged to 64 px. That test, and trials at 128×128 and 256×256, are in
+[`high_resolution_trials.md`](high_resolution_trials.md).
+
 ## The three problems
 
 ### 1. Latent scaling drift

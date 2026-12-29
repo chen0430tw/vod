@@ -68,7 +68,8 @@ test images score 0.4.
   images 90%), at distance 4.5.
 
 Cars, ships and some animals are recognisable, but samples are still blurry and
-clearly worse than real images. We have not compared VOD with a type-A or
+clearly worse than real images. The blur comes mainly from the enlarged 32 px
+training images (§6.6). We have not compared VOD with a type-A or
 type-C model of equal size, and only images have been tested on real data.
 
 ---
@@ -582,6 +583,27 @@ are recognisable in the samples; others cannot be identified, and all are
 blurrier than real images. Among 200 samples we found no copies of training
 images.
 
+### 6.6 Sharpness and higher resolution (exploratory)
+
+These are single runs, and the Stage 1 defaults did not change. Details and
+sample images: [`high_resolution_trials.md`](high_resolution_trials.md).
+
+**Blur.** CIFAR-10 images are 32 px, enlarged to 64 px. We fine-tuned the Stage 1
+model for 3,000 steps on 10,000 Tiny ImageNet images, once at their native 64 px
+and once shrunk to 32 px and enlarged again. Samples reached 86% and 1.5% of the
+fine detail of real images, respectively. The blur therefore comes mainly from the
+training images. Objects were not recognisable in either case.
+
+**Resolution.** We then trained on 15,130 AFHQ animal faces, starting from the
+Stage 1 weights. At 128×128, samples are sharp and many animals are recognisable,
+but facial features are often misplaced. At 256×256, with fewer steps and a
+smaller batch, texture is sharp but almost no sample forms a face.
+
+**Network size.** Two more UNet levels at 128×128 (48.8M instead of 21.2M
+parameters) lowered the held-out loss by at most 1%, and by 0.1% at the highest
+noise levels, where layout is decided. Faces improved slightly. Network size alone
+does not explain the misplaced features; longer training has not been tested.
+
 ---
 
 ## 7. Stage 2: class conditioning via additive embedding
@@ -767,9 +789,11 @@ We recommend this protocol for any new latent-diffusion architecture.
    random selection does as well, use random selection.
 2. **Object-level conditioning**. With the December fixes and guidance 3, a
    classifier recognises the requested class in 56% of Stage 2 samples, but
-   cats, dogs, birds and frogs are still blurry. How much more data, longer
-   training or a larger model would each help has not been measured. The first
-   step is to apply the Stage 1 settings of §6.4 to Stage 2.
+   cats, dogs, birds and frogs are still blurry. In unconditional trials, sharper
+   training images removed most of the blur and a larger network helped little
+   (§6.6). The effect of longer training and more data has not been measured.
+   The first steps are to apply the Stage 1 settings of §6.4 to Stage 2 and to
+   train on images that are natively 64 px or larger.
 3. **Text conditioning** via the existing `enc_text` projection head.
    The same additive-time-embedding path used for class id should
    accept a learned text-token aggregation; cross-attention is not

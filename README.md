@@ -61,6 +61,11 @@ is the next milestone (see Roadmap).
 
 ## News
 
+- **2026-12-28** — Sharpness and high-resolution trials (exploratory, defaults
+  unchanged). The blur came mainly from training on enlarged 32 px images. At
+  128×128, animal faces are sharp and often recognisable, but facial features
+  are often misplaced; 256×256 does not work yet:
+  [`docs/high_resolution_trials.md`](docs/high_resolution_trials.md).
 - **2026-12-28** — Stage 1 tuned: Fréchet distance 6.9 → 4.7 with a larger
   noise shift, a wider model (21.2M parameters) and a longer run. These are the
   new defaults of `run_real_image_rgb64.py`. Stage 2 is not retuned yet. The
@@ -221,6 +226,7 @@ vod/
 │   └── ablations/                # Training / ablation / diagnostic scripts, incl. Stage 1/2
 ├── docs/
 │   ├── stage1_stage2_fixes.md         # Current Stage 1/2 results
+│   ├── high_resolution_trials.md      # Sharpness, 128×128 and 256×256 trials
 │   ├── vod_full_mathematical_formulation.md
 │   ├── vod_hf_compatibility_plan.md   # Phase 1/2/3 plan
 │   ├── hf_modular_mapping.md
@@ -252,6 +258,7 @@ Research milestones (quality gates, not engineering Phases):
 | Unconditional sample fidelity — crisp Chladni samples (v16) | **done** (PASS 5/5) |
 | Scaling — hidden ≥ 128, 32-64 spatial, 50,000 training images | **done** (Stage 1) |
 | Real-image transfer — RGB 64×64 unconditional (Stage 1) | **done** for colour and layout; some objects recognisable, still blurry |
+| Higher resolution — RGB 128×128 and 256×256 animal faces | **exploratory**: 128 sharp but faces often distorted; 256 fails |
 | Conditional generation — class label additive embedding (Stage 2) | **done** (56% class accuracy at guidance 3) |
 | **Stage 3 — ImageNet-100 + controlled field generation** | **active focus** |
 
@@ -307,6 +314,7 @@ this repo is the minimal apparatus to study it.
 ## Documentation
 
 - [`docs/stage1_stage2_fixes.md`](docs/stage1_stage2_fixes.md) — current Stage 1/2 results, causes of the earlier grey samples, training commands
+- [`docs/high_resolution_trials.md`](docs/high_resolution_trials.md) — where the blur comes from, 128×128 and 256×256 trials
 - [`docs/vod_full_mathematical_formulation.md`](docs/vod_full_mathematical_formulation.md) — substrate equations, loss components, ablation results
 - [`docs/vod_hf_compatibility_plan.md`](docs/vod_hf_compatibility_plan.md) — Phase A/B/C roadmap, design decisions
 - [`docs/hf_modular_mapping.md`](docs/hf_modular_mapping.md) — future Modular Diffusers wrapper contract
