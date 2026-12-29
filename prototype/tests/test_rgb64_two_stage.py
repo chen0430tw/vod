@@ -6,6 +6,7 @@ LATENT_HW globally, which would leak into the other tests.
 
 from __future__ import annotations
 
+import math
 import os
 import subprocess
 import sys
@@ -129,3 +130,78 @@ def test_guidance_extrapolates_from_the_unconditional_prediction(tmp_path):
                             env={**os.environ, "PYTHONPATH": str(tmp_path), "PYTHONUTF8": "1",
                                  "OMP_NUM_THREADS": "2"}, timeout=120)
     assert result.returncode == 0, result.stderr
+
+
+def test_stage1_learning_rate_follows_warmup_and_cosine_across_resume(tmp_path):
+    (tmp_path / "datasets.py").write_text(_FAKE_DATASETS, encoding="utf-8")
+    script = "run_real_image_rgb64.py"
+    common = ("--ae-steps", "5", "--warmup-steps", "3", "--cosine-eta-floor", "0.1")
+
+    def expected(step, total):
+        cos = 0.5 * (1 + math.cos(math.pi * step / total))
+        return 1e-3 * min(1.0, (step + 1) / 3) * (0.1 + 0.9 * cos)
+
+    def next_lr(tag):
+        return _load(tmp_path, tag)["opt"]["param_groups"][0]["lr"]
+
+    result = _run(tmp_path, script, *common, "--epochs", "4")       # 2 steps per epoch
+    assert result.returncode == 0, result.stderr
+    assert next_lr("ep1") == pytest.approx(expected(2, 8))
+    assert next_lr("ep4") == pytest.approx(expected(8, 8))
+    # An older checkpoint holds the state of another scheduler class.
+    path = tmp_path / "ckpt" / "v8_ep2.pt"
+    ck = torch.load(path, map_location="cpu")
+    ck["lr_scheduler"] = {"last_epoch": 4, "base_lrs": [1e-3], "T_max": 8}
+    torch.save(ck, path)
+    result = _run(tmp_path, script, *common, "--epochs", "4", "--resume", "ckpt/v8_ep2.pt")
+    assert result.returncode == 0, result.stderr
+    assert next_lr("ep3") == pytest.approx(expected(6, 8))
+
+
+_FLIP_CHECK = """
+import sys
+sys.path.insert(0, sys.argv[1])
+import torch
+import run_real_image_rgb64 as R
+seen, data = [], {}
+real_loss, real_build = R.v_loss, R.build_batched_targets
+def loss(m, x0, schedule):
+    seen.append((m, x0.detach().clone()))
+    return real_loss(m, x0, schedule)
+def build(*a, **k):
+    out = real_build(*a, **k)
+    data.update(out[0])
+    return out
+R.v_loss, R.build_batched_targets = loss, build
+sys.argv = ["x", *sys.argv[2:]]
+R.main()
+m = seen[0][0]
+with torch.no_grad():
+    plain = R.batched_encode(m, data).float()
+    mirror = R.batched_encode(m, {k: v.flip(-2) for k, v in data.items()}).float()
+scale = 1 / plain.std()
+counts = [0, 0]
+for _, x0 in seen:
+    for x in x0:
+        d = [float((ref * scale - x).abs().flatten(1).amax(1).min()) for ref in (plain, mirror)]
+        assert min(d) < 1e-3, d
+        counts[d[1] < d[0]] += 1
+print("counts", *counts)
+"""
+
+
+@pytest.mark.parametrize("flag, mirrored", [("--hflip", True), ("--no-hflip", False)])
+def test_stage1_hflip_trains_on_latents_of_mirrored_images(tmp_path, flag, mirrored):
+    (tmp_path / "datasets.py").write_text(_FAKE_DATASETS, encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, "-c", _FLIP_CHECK, str(_SCRIPTS), "--cpu", "--image-size", "16",
+         "--train-n", "8", "--minibatch-size", "4", "--hidden", "4", "--channels", "4",
+         "--time-dim", "8", "--n-samples", "2", "--ae-steps", "5", "--epochs", "5", flag,
+         "--out", "out", "--report-out", "r.json", "--md-out", "r.md"],
+        cwd=tmp_path, capture_output=True, text=True, encoding="utf-8",
+        env={**os.environ, "PYTHONPATH": str(tmp_path), "PYTHONUTF8": "1",
+             "OMP_NUM_THREADS": "2"}, timeout=300)
+    assert result.returncode == 0, result.stderr
+    plain, mirror = map(int, result.stdout.split("counts")[-1].split())
+    assert plain + mirror == 40 and plain > 0
+    assert (mirror > 0) == mirrored

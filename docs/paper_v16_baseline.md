@@ -1,15 +1,12 @@
 # VOD: A Type-B Substrate-Shared Diffusion Model — from Synthetic Chladni to Real-Image RGB64 with Class Conditioning
 
-**Status**: v16 baseline + Stage 1 (RGB64) + Stage 2 (class cond), 2026-05-07
+**Status**: v16 baseline (2026-05) + Stage 1 (RGB64) + Stage 2 (class cond), revised 2026-12-28
 
-> **Correction, 2026-12-27.** The Stage 1/2 numbers in this draft come from
-> the May runs, which had three defects: latent scaling drift, a limited
-> receptive field and an unsuitable noise schedule. The sample figures are also
-> contrast-stretched per image. Corrected results are in
-> [`stage1_stage2_fixes.md`](stage1_stage2_fixes.md). The abstract, §6–§9 and
-> the Stage 1/2 figures must be rewritten from them before submission, except
-> for §8.5 items 1–2 and the end of §9, which were revised on the same date.
-> The v16 Chladni results (§5) were not re-examined.
+> **Revision note, 2026-12-28.** The abstract, §1.4, §2.7 and §6–§9 now report
+> the December Stage 1/2 runs. The May runs passed the scripts' checks but
+> produced blurry colour regions; §6.3 keeps their key numbers for comparison.
+> Details: [`stage1_stage2_fixes.md`](stage1_stage2_fixes.md). The v16 Chladni
+> results (§5) were not re-examined.
 
 ---
 
@@ -50,34 +47,30 @@ to v16, and codify a five-gate **CPU preflight protocol** that catches
 design-quality failures before GPU training launches. The framework is
 open and the v16 checkpoint is released as the project baseline.
 
-We then transfer the v16 fix bundle to **real-image data**:
+We then move the same substrate to **real images** (CIFAR-10 RGB upsampled to
+64×64, no external pretrained components). This needed new heads and changes to
+the diffusion training:
 
-* **Stage 1 (§6) — RGB 64×64 substrate**: replace the v16 hand-crafted
-  DCT lift with a learned `Conv2d(3, 64, k=3, p=1) → SiLU → Conv2d(64,
-  C=8, k=1)` projection head (mirroring the first stage of the SD VAE
-  encoder, but scaled down and learned from scratch — no external
-  pretrained components). On CIFAR-10 RGB upsampled to 64×64, Gate-0
-  reconstruction is **pixel-level visually identical** to the
-  reference, and trained samples produce image-like color-region
-  structures clearly distinct from rainbow-noise untrained samples
-  (descriptor distance gap 6.0 vs untrained, 17 minutes single-H100
-  wall clock).
+* **Heads**: small learned convolutions replace the hand-crafted DCT lift, and
+  are trained and frozen before the diffusion model.
+* **Diffusion**: the latent scaling is measured after freezing, the denoiser
+  gets self-attention at its bottleneck, and a shifted cosine schedule replaces
+  the linear one, which skipped the noise levels that decide image-wide colour.
 
-* **Stage 2 (§7) — class conditioning**: inject a 10-class CIFAR
-  embedding additively into the timestep embedding path (AdaLN-zero
-  pattern, with null-token + condition-dropout p=0.1 for CFG
-  infrastructure). A same-noise ablation confirms the conditioner is
-  honored: identical DDIM seeds with cond=0 vs random class produce
-  pixel-MSE 0.055 (above the 0.01 PASS threshold), and per-class
-  grids show visible color-tone clustering by class (sky/water classes
-  → blue; ground classes → green/brown). Conditioning does not damage
-  Gate-0 (`distance = 0.004`, *better* than Stage 1 unconditional);
-  unconditional path remains functional via the null token.
+Distances below are Fréchet distances in the features of a small CIFAR-10
+classifier, on 1,000 samples. They are not comparable with published FID; real
+test images score 0.4.
 
-We are explicit that Stage 2 conditioning operates at
-**color-tone-prior** granularity — not object-semantic identity. Object-
-level conditioning at this scale would require a substantially larger
-substrate or a real-scale dataset (proposed in §8.5 future work).
+* **Stage 1 (§6), unconditional**: distance 4.7, against 21.0 with the linear
+  schedule. Per-image colour variation is 0.121, against 0.139 for real images.
+* **Stage 2 (§7), class-conditional**: with classifier-free guidance 3, a
+  classifier recognises the requested class in 56% of samples (chance 10%, real
+  images 90%), at distance 4.5.
+
+Cars, ships and some animals are recognisable, but samples are still blurry and
+clearly worse than real images. The blur comes mainly from the enlarged 32 px
+training images (§6.6). We have not compared VOD with a type-A or
+type-C model of equal size, and only images have been tested on real data.
 
 ---
 
@@ -136,18 +129,15 @@ consequential subset in §5.
    encoder posterior collapse, latent-normalization mismatch, and
    small-timestep noise prediction collapse — together with the
    corresponding fix recipes from the literature.
-5. **Stage 1 — RGB 64×64 transfer** (§6): the v16 fix bundle, with
-   the hand-crafted DCT lift replaced by a learned 2-conv projection
-   head, succeeds on CIFAR-10 RGB without external VAE/CLIP/SD
-   components. We document the failed alternatives (orthogonal Linear
-   parametrization, fixed QR projection, channels=24 no-projection)
-   that the preflight protocol caught before GPU launch.
-6. **Stage 2 — class conditioning interface** (§7): the additive-time-
-   embedding path accepts class labels with a 1-line architecture
-   change (an `nn.Embedding(num_classes+1, time_dim)`), preserves
-   Gate-0 reconstruction, supports CFG-style condition dropout, and
-   measurably shifts the generated distribution (same-noise ablation
-   pixel-MSE 0.055).
+5. **Stage 1 — RGB 64×64 transfer** (§6): the substrate generates real-image
+   content without external VAE/CLIP/SD components, once the DCT lift is
+   replaced by learned convolutions and three training defects are fixed. We
+   document the defects, the failed head designs that the preflight protocol
+   caught before GPU launch, and a tuning study.
+6. **Stage 2 — class conditioning** (§7): an
+   `nn.Embedding(num_classes+1, time_dim)` on the time-embedding path, with
+   condition dropout and classifier-free guidance, gives 56% class accuracy
+   at guidance 3.
 
 ---
 
@@ -186,6 +176,11 @@ Their three-part recipe — (i) rescale schedule to `α_bar[T-1] = 0`,
 (ii) train with v-prediction, (iii) sampler always start from
 last timestep — is our **Fix Q**.
 
+A separate problem appears at higher resolution. Image-wide structure is
+averaged over many pixels, so it survives to much higher noise than detail does,
+and the schedule has to be shifted accordingly (Hoogeboom et al. 2023). Stage
+1/2 use a cosine schedule (Nichol & Dhariwal 2021) with such a shift (§6.3).
+
 ### 2.4 Posterior collapse in latent generative models
 
 He et al. (2019) [aggressive inference], Razavi et al. (2019) [δ-VAE],
@@ -216,7 +211,7 @@ window is what lets the encoder learn local RGB combinations. Our
 **Stage 1** (§6) is a scaled-down version of this first stage:
 `Conv2d(3, 64, k=3, p=1) → SiLU → Conv2d(64, C, k=1)`, learned from
 scratch, no spatial downsample, no pretrained weights. The choice of
-`64` (not 128) is for compute economy at the 8.4M-param scale.
+`64` (not 128) is for compute economy at this scale.
 
 ### 2.7 Classifier-free guidance and condition dropout
 
@@ -224,10 +219,8 @@ Ho & Salimans (2022) introduced *classifier-free guidance* (CFG): train
 a single diffusion model with a probability-`p` chance of replacing the
 condition with a null token, so at inference one can interpolate
 between conditional and unconditional predictions. Our **Stage 2** (§7)
-uses the same condition-dropout pattern with `p=0.1` to provide CFG
-infrastructure for future work. We do not yet exercise CFG at sample
-time; the present work confirms only that the conditioning is honored
-when used directly.
+trains with the same condition dropout, `p=0.1`, and samples with guidance
+scale 3 (§7.3).
 
 ---
 
@@ -466,17 +459,12 @@ mode space rather than collapsing onto a single mode.
 
 ## 6. Stage 1: real-image RGB 64×64 substrate
 
-> **Superseded for sample quality** (2026-12-27), see
-> [`stage1_stage2_fixes.md`](stage1_stage2_fixes.md). The reconstruction and
-> projection-head findings (§6.1–§6.2) are unaffected. The samples in §6.4
-> are shown contrast-stretched, so they look more colourful than they are.
-
 To test whether the v16 fix bundle is Chladni-specific or transfers to a
-real-image distribution, we run a smoke test on **CIFAR-10 RGB upsampled
-to 64×64**. The substrate `U(t,y,x,c)` is preserved; only the
-encode/decode projection heads change, and the lift basis is replaced
-because the v16 hand-crafted DCT lift fails Codex's preflight on RGB
-data (see §6.2).
+real-image distribution, we train on **CIFAR-10 RGB upsampled to 64×64**.
+It does not transfer unchanged. The substrate `U(t,y,x,c)` is preserved, but
+the hand-crafted DCT lift fails Codex's preflight on RGB data and is replaced
+by learned heads (§6.1–§6.2), and the diffusion training needed three fixes
+(§6.3).
 
 ### 6.1 Architecture change: learned Conv2d projection head
 
@@ -499,7 +487,8 @@ hidden=64 size and skip downsampling to isolate the projection-head
 question from the spatial-compression question.
 
 This is **not** an external pretrained encoder. The conv weights are
-learned from scratch as part of the substrate training.
+learned from scratch on reconstruction alone, then frozen before the diffusion
+model is trained (§6.3).
 
 ### 6.2 Why we abandoned hand-crafted lift on RGB
 
@@ -523,51 +512,101 @@ problem whose ground truth is data-correlated**. The learned conv
 gives the encoder enough capacity to find a useful (not necessarily
 orthogonal) representation.
 
-### 6.3 RGB64 results
+### 6.3 What the first runs got wrong
 
-Configuration: CIFAR-10 grayscale → upsample 32→64 RGB, `train_n=1024,
-mb=32, ep=1500, hidden=128, C=8, time_dim=64`. Other v16 fixes (P, Q
-zero-SNR + v-prediction, N EMA, O ep-budget) carry over. Fix R (weak
-decoder) was disabled (`w_weak=0`) because it was designed for the
-grayscale `Linear(1, C)` collapse case; the conv encoder doesn't need
-the same anti-collapse pressure. Wall-clock: ~17 min on a single H100
-(login node).
+The first Stage 1 run (May: 1,024 images, 48,000 steps) passed all five
+verdict checks, with a descriptor distance of 3.89 against 9.89 untrained. The
+samples were nevertheless blurry colour regions, and their amplitude range was
+only 38% of the training images'. There were three separate causes:
 
-| metric | v16 Chladni | **Stage 1 RGB64** |
-|--------|-------------|-------------------|
-| Verdict | PASS 5/5 | **PASS 5/5** |
-| `descriptor_distance(gate0_recon, ref)` | 0.15 | **0.008** (substrate intact) |
-| `descriptor_distance(trained, ref)` | 0.43 | 3.89 |
-| `descriptor_distance(untrained, ref)` | 6.93 | 9.89 |
-| trained vs untrained gap | 6.50 | 6.00 |
-| amp_range trained / ref | 1.38 / 2.00 (69%) | 0.76 / 1.99 (38%) |
-| entropy trained / ref | 4.61 / 4.69 (98%) | 4.50 / 5.07 (89%) |
-| multi-seed std | 0.28 | 1.07 |
+1. **Latent scaling drift.** The scaling factor was measured on the untrained
+   encoder, which then kept training on the reconstruction loss. In a replay the
+   scaled latent std rose from 1 to 4.17, so the denoiser worked at the wrong
+   noise levels. The heads are now trained for 3,000 steps and frozen, and the
+   scaling is measured afterwards.
+2. **Limited view.** An output pixel depended on at most 49 px of the 64×64
+   field. The denoiser now has self-attention at its 16×16 bottleneck.
+3. **Noise schedule.** A pattern that is constant over the image has 4,096
+   times the signal-to-noise ratio of a single cell, so image-wide colour is
+   decided at very high noise. The linear 200-level schedule jumped past that
+   range on its first sampling step. Even an exact denoiser would keep only 22%
+   of the colour variation with 50 sampling steps. We now use a shifted cosine
+   schedule with 1,000 levels and 100 sampling steps.
 
-### 6.4 Visual outcome
+With the first two fixed and 50,000 training images, the schedule alone moves
+the Fréchet distance (§6.5) from 21.0 to 6.9. The five-check verdict passes in
+both cases, so we no longer use it as evidence of sample quality.
 
-`gate0_recon` is **pixel-level visually identical** to `train_reference`
-on RGB64 — the conv encoder/decoder pair successfully round-trips the
-distribution. `trained_sample` produces image-like blurry color regions
-with spatial coherence (visible color blobs, light-dark gradients,
-multi-region structure) — clearly distinct from the rainbow-noise
-`untrained_sample`. We deliberately do **not** describe this as
-object-level generation: at 8.4M parameters, 1024 samples, 64×64 RGB,
-the substrate captures the marginal distribution of color regions but
-not object semantics.
+### 6.4 Tuning
 
-The 6.0-distance gap to untrained is the primary quantitative claim of
-Stage 1: type-B substrate generalizes to real-image RGB64 without
-external VAE/CLIP, with a ~17-minute single-GPU training budget.
+Each tuning run has 80,000 steps at batch size 32, a learning-rate warmup and
+random left-right flips.
+
+| Noise shift | Peak learning rate | Hidden width | Fréchet distance |
+|---|---|---|---|
+| 2 | 6e-4 | 128 | 8.3 |
+| 3 | 6e-4 | 128 | 5.7 |
+| 4 | 6e-4 | 128 | 5.4 |
+| 3 | 2e-4 | 128 | 5.3 |
+| 4 | 2e-4 | 128 | 5.2 |
+| 3 | 2e-4 | 192 | 4.7 |
+| **4** | **2e-4** | **192** | **4.5** |
+
+The noise shift matters most. The learning rate that wins in short runs (6e-4)
+is not the best one in full runs. Repeating one setting with a second seed
+changed the distance by 0.1. The full table is in
+[`stage1_stage2_fixes.md`](stage1_stage2_fixes.md#stage-1-tuning).
+
+### 6.5 Results
+
+The final model has 21.2M parameters. It trained for 81,276 steps on 50,000
+images, in about 45 minutes and 15 GB on one H100.
+
+| | Linear schedule | Shifted cosine | **Tuned** | Real test images |
+|---|---|---|---|---|
+| Fréchet distance | 21.0 | 6.9 | **4.7** | 0.4 |
+| Per-image colour std | 0.025 | 0.105 | **0.121** | 0.139 |
+| Pairwise difference | 0.009 | 0.083 | **0.099** | 0.121 |
+
+*1,000 samples, 100 sampling steps, compared with 1,000 held-out test images.
+The tuned settings were chosen on the same test images, so 4.7 is slightly
+optimistic.*
+
+![Stage 1 samples](figures/stage1_tuning.png)
+
+*Rows 1–3: shifted cosine before tuning. Rows 4–7: tuned. Last row: real
+images. Not contrast-stretched.*
+
+Reconstruction through the frozen heads is visually identical to the input
+(mean squared error 0.00014 on a [−1, 1] range). Cars, ships and some animals
+are recognisable in the samples; others cannot be identified, and all are
+blurrier than real images. Among 200 samples we found no copies of training
+images.
+
+### 6.6 Sharpness and higher resolution (exploratory)
+
+These are single runs, and the Stage 1 defaults did not change. Details and
+sample images: [`high_resolution_trials.md`](high_resolution_trials.md).
+
+**Blur.** CIFAR-10 images are 32 px, enlarged to 64 px. We fine-tuned the Stage 1
+model for 3,000 steps on 10,000 Tiny ImageNet images, once at their native 64 px
+and once shrunk to 32 px and enlarged again. Samples reached 86% and 1.5% of the
+fine detail of real images, respectively. The blur therefore comes mainly from the
+training images. Objects were not recognisable in either case.
+
+**Resolution.** We then trained on 15,130 AFHQ animal faces, starting from the
+Stage 1 weights. At 128×128, samples are sharp and many animals are recognisable,
+but facial features are often misplaced. At 256×256, with fewer steps and a
+smaller batch, texture is sharp but almost no sample forms a face.
+
+**Network size.** Two more UNet levels at 128×128 (48.8M instead of 21.2M
+parameters) lowered the held-out loss by at most 1%, and by 0.1% at the highest
+noise levels, where layout is decided. Faces improved slightly. Network size alone
+does not explain the misplaced features; longer training has not been tested.
 
 ---
 
 ## 7. Stage 2: class conditioning via additive embedding
-
-> **Superseded for sample quality** (2026-12-27), see
-> [`stage1_stage2_fixes.md`](stage1_stage2_fixes.md). With the three fixes and
-> guidance 3, the requested class is recognised in 56% of samples, so
-> conditioning now goes beyond the colour tone described in §7.4.
 
 Stage 2 tests whether the conditioning interface is intact: can a class
 label, injected through the standard timestep-embedding additive path,
@@ -591,84 +630,53 @@ weight) preserves the unconditional path: `cond=None` evaluates to the
 null token and recovers the v16 unconditional behaviour.
 
 Train-time **condition dropout** at p=0.1 randomly replaces the class
-id with the null token, providing the standard CFG infrastructure (Ho
-& Salimans 2022, Classifier-Free Guidance).
+id with the null token, so that classifier-free guidance (Ho & Salimans
+2022) can be used when sampling.
 
-### 7.2 Stage 2 results
+### 7.2 Configuration
 
-Configuration matches Stage 1 plus: `num_classes=10` (CIFAR-10),
-`p_drop_cond=0.1`, `samples_per_class=4`. Wall-clock: ~25 min on a
-single H100 (login node).
+Stage 2 includes the three fixes of §6.3 but **not** the tuning of §6.4: noise
+shift 2, hidden width 128 (9.5M parameters), learning rate 1e-4, about 48,000
+steps on 50,000 images. Its numbers should therefore not be read as a
+conditional-versus-unconditional comparison with the tuned Stage 1 model.
 
-| metric | Stage 1 (uncond) | **Stage 2 (cond)** |
-|--------|------------------|--------------------|
-| Verdict | PASS 5/5 | **PASS 5/5** |
-| `descriptor_distance(gate0, ref)` | 0.008 | **0.004** (cond does not break Gate-0) |
-| `descriptor_distance(trained, ref)` | 3.89 | **3.05** (-22%, cond improves fit) |
-| `descriptor_distance(untrained, ref)` | 9.89 | 9.99 |
-| L_diff plateau (training) | 0.5–0.7 | **0.16–0.30** (cond simplifies the prediction task) |
+### 7.3 Results
 
-### 7.3 Effect-of-condition test
+Guidance needs no retraining. Class accuracy is measured with a CIFAR-10
+classifier that reaches 90% on real test images; chance is 10%.
 
-To verify the conditioning is not silently ignored, we run **same-noise
-ablation**: identical DDIM noise seeds but two cond settings:
+| Guidance scale | Class accuracy | Fréchet distance | Per-image colour std |
+|---|---|---|---|
+| 1 (off) | 27% | 5.8 | 0.110 |
+| 2 | 43% | 4.6 | 0.122 |
+| **3 (default)** | **56%** | **4.5** | 0.136 |
+| 5 | 65% | 5.9 | 0.163 |
 
-* `cond = [0, 0, 0, 0, 0, 0, 0, 0]` (all class 0 = airplane)
-* `cond = [random class id]` (one random label per sample)
+![Stage 2 guidance](figures/stage2_guidance.png)
 
-If the conditioner is honored, the same noise seed should produce
-**different** images under different cond. If ignored, identical.
+*Guidance 1, 3 and 5, three rows each. Columns are airplane, automobile, bird,
+cat, deer, dog, frog, horse, ship and truck.*
 
-Result:
+A same-noise test confirms that the label is used: changing only the class
+changes the samples by a mean squared error of 0.056 without guidance. With
+guidance 3, trucks, ships and horses are recognisable, while cats, dogs, birds
+and frogs are still blurry. At scale 5, colours start to look oversaturated.
 
-```
-cond_effect MSE (same-noise, cond=0 vs cond=random) = 0.0552
-                                  ← > 0.01 PASS threshold
-```
+The May run, before the fixes, showed only a shift in colour tone by class. We
+had attributed this to scale and expected to need about 100M parameters or a
+much larger dataset. The 9.5M-parameter model above shows that this estimate
+was too pessimistic.
 
-Visually, `cond_class0.png` (8 images all cls=0) shows uniform
-blue/sky-tone color blobs; `cond_random.png` (same 8 noise seeds,
-different class ids) shows diverse color palettes (blue, brown, green,
-purple) per sample. The class label is reliably shifting the
-distribution mode that the model converges to.
+### 7.4 What Stage 2 shows
 
-### 7.4 Per-class generation
+1. The additive time-embedding path also carries class information, without a
+   separate architecture for conditioning.
+2. Conditioning does not affect reconstruction, because the heads are frozen
+   before the conditional model is trained.
+3. The null token keeps the unconditional path working, which guidance relies
+   on.
 
-The `per_class_grid.png` (10 classes × 4 samples) shows visible
-**color-tone clustering by class** — sky/water classes (airplane,
-ship, bird) skew blue; ground classes (deer, dog, frog) skew
-green/brown; vehicle classes skew warm grays.
-
-Honest scoping: Stage 2 conditioning is at **color-tone-prior**
-granularity, not object-semantic. At 8.4M parameters, 64×64 RGB, and
-1024 samples, the conditioner shifts the marginal-color-distribution
-that DDIM converges to, not the object identity. Object-level
-conditioning would require either (a) a substantially larger substrate
-(~100M params), (b) a real-scale dataset (ImageNet-1K curated subset,
-e.g. selected as discussed in §8.5), or both.
-
-### 7.5 Stage 2 contributions to the type-B argument
-
-Stage 2 closes a logical hole left by Stage 1: a substrate that can
-generate image-like outputs but cannot be controlled is not a useful
-substrate. The type-B claim — "single shared U(t,y,x,c) field
-projected to per-modality views" — implicitly requires that the field
-admit **conditioning** without breaking the projection contracts.
-Stage 2 confirms:
-
-1. The same additive-time-embedding path that carries timestep
-   information also accepts class embeddings — no architecture
-   special-case for conditioning.
-2. The Gate-0 reconstruction (`distance = 0.004`) is **better** with
-   conditioning than without (Stage 1 was 0.008) — conditioning does
-   not damage the substrate's encode/decode contract.
-3. Condition dropout at p=0.1 leaves the unconditional path
-   functional: the null token produces the same kind of output as
-   Stage 1's unconditional run.
-
-This is the minimum-effort confirmation that VOD-type-B is
-conditioning-ready. Real text/audio conditioning is future work but
-inherits the same additive-embedding path.
+Text and audio conditioning are untested.
 
 ---
 
@@ -682,31 +690,25 @@ incremental settings:
 * **v16 Chladni** (16×16 grayscale synthetic, §5): full-PASS verdict,
   sharp blocky-tile generation, descriptor distance 0.43 vs untrained
   6.93.
-* **Stage 1 RGB64** (CIFAR-10 RGB upsampled to 64×64, §6): Gate-0
-  pixel-perfect, image-like color-region samples, descriptor gap 6.0
-  vs untrained.
-* **Stage 2 class conditioning** (10 CIFAR classes, §7): cond-effect
-  pixel-MSE 0.055 (>>0 PASS threshold), Gate-0 unchanged, color-tone
-  clustering by class.
+* **Stage 1 RGB64** (CIFAR-10 RGB upsampled to 64×64, §6): Fréchet distance
+  4.7 (21.0 with the linear schedule, 0.4 for real images), with some
+  recognisable objects.
+* **Stage 2 class conditioning** (10 CIFAR classes, §7): 56% class accuracy
+  at guidance 3.
 
-The single architectural change required to move from v16 to Stage 1
-was replacing the hand-crafted DCT lift with a learned 2-conv
-projection head (`Conv2d(3, 64, k=3, p=1) → SiLU → Conv2d(64, C,
-k=1)`). The single change for Stage 2 was an additive class embedding
-on the time-embedding path. **The substrate `U(t,y,x,c)` itself was
-not modified** between v16 and Stages 1/2 — only the modality
-projection heads changed.
+Moving from v16 to Stage 1 required learned convolutional heads in place of
+the DCT lift, bottleneck attention in the denoiser, and the training changes of
+§6.3. Stage 2 adds a class embedding on the time-embedding path. The substrate
+`U(t,y,x,c)` keeps the same form throughout: one shared, pixel-aligned field.
 
-**Open scaling**: 8.4M params, 1024 train samples, 64×64 RGB on a
-single H100 produces image-like color blobs but not object-level
-generation. Object-level generation likely requires either ~100M
-params or ImageNet-scale curated data (proposed in §8.5).
+**Open scaling.** Widening the model from 9.5M to 21.2M parameters lowered the
+Stage 1 distance by about 0.65, so model size is still a limit. We have not
+separated the effects of still larger models, more data and longer training.
 
-*Correction, 2026-12-27:* this estimate was too pessimistic. With the fixes in
-[`stage1_stage2_fixes.md`](stage1_stage2_fixes.md), a 9.5M-parameter model
-trained on 50,000 CIFAR-10 images produces recognisable trucks, ships and
-horses. Other classes are still blurry, so the effect of model size and data
-remains to be measured.
+**Weak checks hide failures.** Stage 1 samples passed every automatic check
+while being nearly grey, and per-image contrast stretching in the saved grids
+hid it. Comparing colour variation with real images and looking at unstretched
+samples shows the problem at once.
 
 ### 8.2 The Linear(1, C) encoder lesson
 
@@ -733,12 +735,11 @@ We recommend this protocol for any new latent-diffusion architecture.
 
 ### 8.4 Limitations
 
-1. **Synthetic data**. We have not yet validated on natural-image
-   distributions. Chladni blocky-scattering is a designer-chosen
+1. **Data**. Real-image results cover only CIFAR-10 upsampled to 64×64, whose
+   true detail is 32×32. Chladni blocky-scattering is a designer-chosen
    stress test, not a public benchmark.
-2. **Scale**. 8.4M parameters and 16×16 spatial. Scaling to 256×256
-   and 0.1–1B parameters will require additional architectural and
-   compute commitments.
+2. **Scale and evaluation**. At most 21.2M parameters. Distances use our own
+   small classifier and 1,000 samples, and most settings were trained once.
 3. **DCT lift is not data-adaptive**. PCA / wavelet / learned
    orthogonal bases may further reduce post-train channel correlation.
 4. **Gate-1 preflight does not strictly PASS for Chladni**. The
@@ -788,8 +789,11 @@ We recommend this protocol for any new latent-diffusion architecture.
    random selection does as well, use random selection.
 2. **Object-level conditioning**. With the December fixes and guidance 3, a
    classifier recognises the requested class in 56% of Stage 2 samples, but
-   cats, dogs, birds and frogs are still blurry. How much more data, longer
-   training or a larger model would each help has not been measured.
+   cats, dogs, birds and frogs are still blurry. In unconditional trials, sharper
+   training images removed most of the blur and a larger network helped little
+   (§6.6). The effect of longer training and more data has not been measured.
+   The first steps are to apply the Stage 1 settings of §6.4 to Stage 2 and to
+   train on images that are natively 64 px or larger.
 3. **Text conditioning** via the existing `enc_text` projection head.
    The same additive-time-embedding path used for class id should
    accept a learned text-token aggregation; cross-attention is not
@@ -811,19 +815,15 @@ and demonstrated three incrementally harder settings:
 1. **v16 Chladni** (synthetic 16×16 grayscale, §5): full PASS-5/5,
    sharp tile generation, lineage of fifteen literature-grounded
    fixes from non-converging prototype to baseline.
-2. **Stage 1 RGB64** (real CIFAR-10 RGB upsampled to 64×64, §6): the
-   v16 fix bundle + a learned 2-conv projection head (no external
-   VAE) reproduces image-like color-region structures. Gate-0
-   reconstruction is pixel-level visually identical to the reference.
+2. **Stage 1 RGB64** (real CIFAR-10 RGB upsampled to 64×64, §6): learned
+   convolutional heads and three training fixes give a Fréchet distance of 4.7
+   and some recognisable objects, without an external VAE.
 3. **Stage 2 class conditioning** (§7): an `nn.Embedding(11, time_dim)`
-   added on the timestep-embedding path is sufficient to inject
-   class information; cond-effect MSE 0.055 confirms the conditioner
-   is honored, Gate-0 reconstruction improves slightly, and CFG-style
-   condition dropout preserves the unconditional path.
+   on the timestep-embedding path, with classifier-free guidance, gives 56%
+   class accuracy.
 
-The substrate `U(t,y,x,c)` is unchanged across all three settings —
-only the modality projection heads differ. We argue this is the
-minimum viable demonstration that type-B is a real architectural
+All three settings diffuse a single shared field `U(t,y,x,c)`. We argue this is
+the minimum viable demonstration that type-B is a real architectural
 choice, distinct from both LDM (type A, modality-private VAE) and
 Sora-style (type C, modality-private encoder + shared backbone). The
 fix bundle, preflight protocol, and three baselines (v16 / RGB64 /
@@ -832,7 +832,7 @@ RGB64-cond) are released as a single open repository.
 The distinction from LDM is architectural, not a matter of training. Like
 LDM, Stage 1/2 train and freeze an encoder and decoder before the diffusion
 model. What differs is their role: each image head is two convolutions (7,179
-parameters for encoder and decoder together, 0.08% of the model), the field
+parameters for encoder and decoder together, under 0.1% of the model), the field
 keeps the full pixel resolution, and it is designed to be shared by all
 modalities. Only images have been tested on real data, so whether sharing one
 field helps across modalities is still open.
@@ -867,6 +867,11 @@ converged without that external sanity check.
 | `scripts/sanity_v16_lift.py` | CPU preflight sanity gate |
 | `scripts/preflight_v16.py` | CPU preflight 4-gate check |
 | `scripts/forensic_v16_diffusion.py` | three-layer forensic probe |
+
+The `baseline_rgb64_*` directories and nano5 checkpoints below hold the
+superseded May runs. Commands for the current runs are in
+[`stage1_stage2_fixes.md`](stage1_stage2_fixes.md#reproducing); their
+checkpoints are not in the repository.
 
 ### Stage 1 RGB64 (§6)
 
@@ -926,3 +931,8 @@ converged without that external sanity check.
 11. Xiang W., Yang H., Huang D., Wang Y. (2023). *Denoising Diffusion
    Autoencoders are Unified Self-supervised Learners.* ICCV 2023.
    arXiv:2303.09769. **[§8.5 denoiser features]**
+12. Hoogeboom E., Heek J., Salimans T. (2023). *simple diffusion: End-to-end
+   diffusion for high resolution images.* ICML 2023. arXiv:2301.11093.
+   **[§6.3 shifted noise schedule]**
+13. Nichol A., Dhariwal P. (2021). *Improved Denoising Diffusion Probabilistic
+   Models.* ICML 2021. arXiv:2102.09672. **[§6.3 cosine schedule]**

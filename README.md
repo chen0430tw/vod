@@ -28,7 +28,7 @@ diffusion architecture: a single shared entropy field
 This contrasts with type C designs (Sora, LPM 1.0) that route each
 modality through independent encoders into a shared backbone.
 
-**Status: research prototype, about 8–9M parameters. Stage 1/2 samples were
+**Status: research prototype, about 9–21M parameters. Stage 1/2 samples were
 fixed in December 2026; object quality is still well below real images.**
 
 * **v16 Chladni 16×16 grayscale** — synthetic substrate baseline,
@@ -36,8 +36,9 @@ fixed in December 2026; object quality is still well below real images.**
   PASS 5/5 (paper §5).
 * **Stage 1 RGB 64×64** — real CIFAR-10 RGB with learned Conv2d
   projection head. Reconstruction is visually identical to the input.
-  Generated colour variation is 0.105, against 0.139 for real images
-  (0.025 before the noise-schedule fix).
+  Generated colour variation is 0.121, against 0.139 for real images
+  (0.025 before the noise-schedule fix). Cars, ships and animals are often
+  recognisable but still blurry.
 * **Stage 2 class conditioning** — additive class embedding on the
   time-emb path, sampled with classifier-free guidance. A CIFAR-10
   classifier recognises the requested class in 56% of samples (chance
@@ -60,6 +61,15 @@ is the next milestone (see Roadmap).
 
 ## News
 
+- **2026-12-28** — Sharpness and high-resolution trials (exploratory, defaults
+  unchanged). The blur came mainly from training on enlarged 32 px images. At
+  128×128, animal faces are sharp and often recognisable, but facial features
+  are often misplaced; 256×256 does not work yet:
+  [`docs/high_resolution_trials.md`](docs/high_resolution_trials.md).
+- **2026-12-28** — Stage 1 tuned: Fréchet distance 6.9 → 4.7 with a larger
+  noise shift, a wider model (21.2M parameters) and a longer run. These are the
+  new defaults of `run_real_image_rgb64.py`. Stage 2 is not retuned yet. The
+  paper draft now reports the December results.
 - **2026-12-27** — Stage 1 and Stage 2 fixed. The May runs passed their
   checks but produced blurry colour regions, because of latent scaling
   drift, a limited receptive field and a noise schedule that skipped the
@@ -216,6 +226,7 @@ vod/
 │   └── ablations/                # Training / ablation / diagnostic scripts, incl. Stage 1/2
 ├── docs/
 │   ├── stage1_stage2_fixes.md         # Current Stage 1/2 results
+│   ├── high_resolution_trials.md      # Sharpness, 128×128 and 256×256 trials
 │   ├── vod_full_mathematical_formulation.md
 │   ├── vod_hf_compatibility_plan.md   # Phase 1/2/3 plan
 │   ├── hf_modular_mapping.md
@@ -246,7 +257,8 @@ Research milestones (quality gates, not engineering Phases):
 | DDPM/DDIM — unconditional generation pipeline | **done** |
 | Unconditional sample fidelity — crisp Chladni samples (v16) | **done** (PASS 5/5) |
 | Scaling — hidden ≥ 128, 32-64 spatial, 50,000 training images | **done** (Stage 1) |
-| Real-image transfer — RGB 64×64 unconditional (Stage 1) | **done** for colour and layout; objects still blurry |
+| Real-image transfer — RGB 64×64 unconditional (Stage 1) | **done** for colour and layout; some objects recognisable, still blurry |
+| Higher resolution — RGB 128×128 and 256×256 animal faces | **exploratory**: 128 sharp but faces often distorted; 256 fails |
 | Conditional generation — class label additive embedding (Stage 2) | **done** (56% class accuracy at guidance 3) |
 | **Stage 3 — ImageNet-100 + controlled field generation** | **active focus** |
 
@@ -302,6 +314,7 @@ this repo is the minimal apparatus to study it.
 ## Documentation
 
 - [`docs/stage1_stage2_fixes.md`](docs/stage1_stage2_fixes.md) — current Stage 1/2 results, causes of the earlier grey samples, training commands
+- [`docs/high_resolution_trials.md`](docs/high_resolution_trials.md) — where the blur comes from, 128×128 and 256×256 trials
 - [`docs/vod_full_mathematical_formulation.md`](docs/vod_full_mathematical_formulation.md) — substrate equations, loss components, ablation results
 - [`docs/vod_hf_compatibility_plan.md`](docs/vod_hf_compatibility_plan.md) — Phase A/B/C roadmap, design decisions
 - [`docs/hf_modular_mapping.md`](docs/hf_modular_mapping.md) — future Modular Diffusers wrapper contract
